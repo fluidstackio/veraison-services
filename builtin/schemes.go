@@ -15,6 +15,7 @@ import (
 	scheme6 "github.com/veraison/services/scheme/psa-iot"
 	scheme2 "github.com/veraison/services/scheme/riot"
 	scheme7 "github.com/veraison/services/scheme/sevsnp"
+	scheme10 "github.com/veraison/services/scheme/spdm"
 	scheme4 "github.com/veraison/services/scheme/tpm-enacttrust"
 )
 
