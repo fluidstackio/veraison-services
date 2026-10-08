@@ -1,0 +1,36 @@
+{
+  "tag-identity": {
+    "id": "00000000-0000-0000-0000-00000000a001"
+  },
+  "entities": [
+    {
+      "name": "Fluidstack",
+      "regid": "https://fluidstack.io",
+      "roles": ["tagCreator", "creator", "maintainer"]
+    }
+  ],
+  "triples": {
+    "attester-verification-keys": [
+      {
+        "environment": {
+          "class": {
+            "id": {
+              "type": "bytes",
+              "value": "b3BlbmdlYXItY204MTAwLzI1LjExLjI="
+            }
+          },
+          "instance": {
+            "type": "bytes",
+            "value": "b2ctY204MTAwLTAwMDE="
+          }
+        },
+        "verification-keys": [
+          {
+            "type": "pkix-base64-key",
+            "value": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEw0WBT1s9Y3lICFwIAf3YT0OnlMk5\nNK4tPWgy5GBA/RjB3/fyXXzw9fjNGQuuZ/vYHzc+wx3ZTWKK9mHPNgGahQ==\n-----END PUBLIC KEY-----"
+          }
+        ]
+      }
+    ]
+  }
+}

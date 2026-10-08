@@ -1,0 +1,52 @@
+{
+  "tag-identity": {
+    "id": "00000000-0000-0000-0000-00000000a002"
+  },
+  "entities": [
+    {
+      "name": "Fluidstack",
+      "regid": "https://fluidstack.io",
+      "roles": ["tagCreator", "creator", "maintainer"]
+    }
+  ],
+  "triples": {
+    "reference-values": [
+      {
+        "environment": {
+          "class": {
+            "id": {
+              "type": "bytes",
+              "value": "b3BlbmdlYXItY204MTAwLzI1LjExLjI="
+            }
+          }
+        },
+        "measurements": [
+          {
+            "value": {
+              "name": "0",
+              "digests": [[1, "oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA"]]
+            }
+          },
+          {
+            "value": {
+              "name": "1",
+              "digests": [[1, "sbGxsbGxsbGxsbGxsbGxsbGxsbGxsbGxsbGxsbGxsbE"]]
+            }
+          },
+          {
+            "value": {
+              "name": "4",
+              "digests": [[1, "xMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMQ"]]
+            }
+          },
+          {
+            "value": {
+              "name": "15",
+              "digests": [[1, "39_f39_f39_f39_f39_f39_f39_f39_f39_f39_f398"]]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
