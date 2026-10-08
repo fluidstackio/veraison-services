@@ -12,6 +12,7 @@ SUBDIR += psa-iot
 SUBDIR += riot
 SUBDIR += sevsnp
 SUBDIR += spdm
+SUBDIR += tcg-tpm
 SUBDIR += tpm-enacttrust
 
 SUBDIR += amd-kds-coserv
