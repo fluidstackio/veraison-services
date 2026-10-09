@@ -1,0 +1,155 @@
+// Copyright 2026 Contributors to the Veraison project.
+// SPDX-License-Identifier: Apache-2.0
+
+package admission
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// DetectionKind classifies a channel-control failure. Each value is a thing the
+// public side treats as a security event, not a routine error.
+type DetectionKind string
+
+const (
+	// DetectMalformedClientCert: the client cert lacks the node-id / EK SANs the
+	// binding requires, so it cannot be a device credential this system minted.
+	DetectMalformedClientCert DetectionKind = "malformed-client-cert"
+	// DetectUnpinnedClient: the client presents a cert for a node id that was
+	// never enrolled. A cert that chains to the CA but has no pin is still rogue.
+	DetectUnpinnedClient DetectionKind = "unpinned-client"
+	// DetectCredentialMismatch: the cert chains and names an enrolled device, but
+	// is not the exact credential pinned for it (re-issued, copied, or swapped).
+	DetectCredentialMismatch DetectionKind = "credential-mismatch"
+	// DetectEKMismatch: the cert's bound EK is not the EK enrolled for this
+	// device. This is the headline detection -- a client credential presented for
+	// a TPM that is not the one it claims.
+	DetectEKMismatch DetectionKind = "ek-mismatch"
+	// DetectChannelIdentityMismatch: the evidence submitted over the channel is
+	// for a different device than the channel's client certificate authenticates.
+	DetectChannelIdentityMismatch DetectionKind = "channel-identity-mismatch"
+)
+
+// Detection is a reported channel-control event.
+type Detection struct {
+	Kind   DetectionKind `json:"kind"`
+	NodeID string        `json:"node_id,omitempty"`
+	Detail string        `json:"detail"`
+	At     time.Time     `json:"at"`
+}
+
+func (d Detection) Error() string {
+	if d.NodeID != "" {
+		return fmt.Sprintf("%s (node %s): %s", d.Kind, d.NodeID, d.Detail)
+	}
+	return fmt.Sprintf("%s: %s", d.Kind, d.Detail)
+}
+
+// Verifier applies the public-side pin and EK-binding checks and reports any
+// failure as a Detection before rejecting the connection.
+type Verifier struct {
+	reg      *Registry
+	onDetect func(Detection)
+	now      func() time.Time
+}
+
+// NewVerifier wires a registry to a detection sink. onDetect is called for every
+// detection (log it, page on it, feed your SIEM); it may be nil.
+func NewVerifier(reg *Registry, onDetect func(Detection)) *Verifier {
+	return &Verifier{reg: reg, onDetect: onDetect, now: time.Now}
+}
+
+func (v *Verifier) fire(kind DetectionKind, nodeID, format string, args ...any) error {
+	d := Detection{Kind: kind, NodeID: nodeID, Detail: fmt.Sprintf(format, args...), At: v.now().UTC()}
+	if v.onDetect != nil {
+		v.onDetect(d)
+	}
+	return d
+}
+
+// VerifyClient runs the pin and EK-binding checks against a client leaf that has
+// already passed standard chain verification. It returns a Detection (which is
+// an error) on any mismatch, after firing it.
+//
+// The order matters for the quality of the report: identify the device first, so
+// an EK mismatch is attributed to the right node id rather than reported as an
+// anonymous failure.
+func (v *Verifier) VerifyClient(leaf *x509.Certificate) error {
+	nodeID, err := NodeIDFromCert(leaf)
+	if err != nil {
+		return v.fire(DetectMalformedClientCert, "", "%v", err)
+	}
+	ekFromCert, err := EKSHA256FromCert(leaf)
+	if err != nil {
+		return v.fire(DetectMalformedClientCert, nodeID, "%v", err)
+	}
+
+	pin, ok := v.reg.ByNodeID(nodeID)
+	if !ok {
+		return v.fire(DetectUnpinnedClient, nodeID,
+			"client cert names a device with no enrollment pin")
+	}
+
+	if !strings.EqualFold(CertSHA256(leaf), pin.ClientCertSHA256) {
+		return v.fire(DetectCredentialMismatch, nodeID,
+			"presented client cert %s is not the pinned credential %s",
+			CertSHA256(leaf), pin.ClientCertSHA256)
+	}
+
+	if !strings.EqualFold(ekFromCert, pin.EKSHA256) {
+		return v.fire(DetectEKMismatch, nodeID,
+			"client cert is bound to EK %s but device is enrolled with EK %s",
+			ekFromCert, pin.EKSHA256)
+	}
+
+	return nil
+}
+
+// VerifyConnection is for tls.Config.VerifyConnection: it runs VerifyClient on
+// the verified peer leaf. Standard verification (chain, validity, client-auth
+// EKU) has already run, so a failure here is specifically a pin/EK violation.
+func (v *Verifier) VerifyConnection(cs tls.ConnectionState) error {
+	if len(cs.PeerCertificates) == 0 {
+		return v.fire(DetectMalformedClientCert, "", "no client certificate presented")
+	}
+	return v.VerifyClient(cs.PeerCertificates[0])
+}
+
+// ServerTLSConfig builds an mTLS server config that requires a client cert
+// chaining to clientCA and then applies the pin/EK checks. The device needs no
+// trust beyond its own credential and the server's identity, exactly because
+// everything else is endorsed by the TPM.
+func (v *Verifier) ServerTLSConfig(serverCert tls.Certificate, clientCA *x509.CertPool) *tls.Config {
+	return &tls.Config{
+		MinVersion:       tls.VersionTLS12,
+		Certificates:     []tls.Certificate{serverCert},
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		ClientCAs:        clientCA,
+		VerifyConnection: v.VerifyConnection,
+	}
+}
+
+// CheckEvidenceChannel confirms the evidence bundle was submitted over the
+// channel authenticated for the same device. The TLS handshake proves the client
+// holds a pinned credential; this proves the credential matches the evidence,
+// closing the gap where a valid device replays another device's bundle.
+func (v *Verifier) CheckEvidenceChannel(cs *tls.ConnectionState, bundleNodeID string) error {
+	if cs == nil || len(cs.PeerCertificates) == 0 {
+		return v.fire(DetectMalformedClientCert, bundleNodeID,
+			"evidence arrived over a channel with no client certificate")
+	}
+	channelNodeID, err := NodeIDFromCert(cs.PeerCertificates[0])
+	if err != nil {
+		return v.fire(DetectMalformedClientCert, bundleNodeID, "%v", err)
+	}
+	if channelNodeID != bundleNodeID {
+		return v.fire(DetectChannelIdentityMismatch, channelNodeID,
+			"evidence for node %q submitted over a channel authenticated as %q",
+			bundleNodeID, channelNodeID)
+	}
+	return nil
+}
