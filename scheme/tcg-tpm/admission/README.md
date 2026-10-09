@@ -60,8 +60,10 @@ genuine device cannot submit another device's evidence over its own channel.
 ## Where this runs
 
 This is the admission (PEP) front door, kept separate from the Veraison verifier
-so the upstream TLS server is not forked. The device agent (`../agent`) is the
-mTLS client; it presents the credential above, pins the server, opens the session
-and submits — needing no trust beyond its own cert and the server's identity. The
-remaining PEP work (verify the returned EAR, drive the foundry ZTP transition) sits
-on top of this layer.
+so the upstream TLS server is not forked. The mTLS client is the **collector**
+(`../collector`), which holds the per-device credential and conveys evidence on the
+device's behalf; the **attestor** (`../attestor`) only produces evidence and holds
+no network credential. The collector presents the per-device cert, pins the server,
+opens the session and submits — needing no trust beyond that cert and the server's
+identity. The remaining PEP work (verify the returned EAR, drive the foundry ZTP
+transition) sits on top of this layer.
