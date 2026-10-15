@@ -1,14 +1,11 @@
 # TCG-TPM attestor
 
-The **Attester** role (runbook §04, evidence production). `fs-tpm-attestor` runs on
-the Opengear CM8100 and does exactly one thing: quote the TPM over a nonce it is
-given and emit the CBOR evidence bundle the `TCG-TPM` scheme appraises.
+`fs-tpm-attestor` runs on the Opengear CM8100 and is the device-side connect-back
+client: it dials the [collector](../collector) over mTLS to enrol, attest, and renew,
+and it quotes the TPM. It holds its own key and its TPM — nothing else.
 
-It holds no network credential and never talks to Veraison — conveying evidence is
-the [collector](../collector)'s job. That separation lets the attestor live in the
-device's unmeasured config overlay with nothing but tpm2-tools and a persisted AK,
-and keeps the party that *produces* evidence distinct from the party that
-*conveys* it.
+See [`../docs/connect-back-protocol.md`](../docs/connect-back-protocol.md) and
+[`../docs/device-identity-and-enrollment.md`](../docs/device-identity-and-enrollment.md).
 
 ## Build
 
@@ -21,30 +18,60 @@ make host                  # build for this host, for a quick smoke test
 Static (`CGO_ENABLED=0`): drops onto the device with no runtime deps beyond
 tpm2-tools.
 
-## Use
+## Commands
+
+### `enroll` — earn a per-device credential (once, or after a revoke)
+
+Present the bootstrap/IDevID credential, prove the TPM via credential activation,
+and receive a per-device EK-bound cert. The client key is generated here and never
+leaves the device.
 
 ```bash
-fs-tpm-attestor \
-  --node-id og-cm8100-0001 \
-  --nonce   "<base64 nonce>" \
-  --pcrs    sha256:0,1,4,15 \
-  --ak-ctx  0x81010002 \
-  --tpm     device:/dev/tpmrm0 \
-  --out     evidence.cbor        # or "-" to stream the bundle to stdout
+fs-tpm-attestor enroll \
+  --collector      https://collector:9443 \
+  --server-pin     <hex sha256 of collector SPKI> \   # or --server-ca <pem>
+  --bootstrap-cert ./bootstrap.crt  --bootstrap-key ./bootstrap.key \
+  --ek-cert        ./ek.crt \        # provisioned EK certificate (PEM or DER)
+  --ek-ctx         0x81010001 \      # EK handle/context for activatecredential
+  --ak-ctx         0x81010002 \
+  --out-cert       ./client.crt  --out-key ./client.key
 ```
 
-`--out -` writes the bundle to stdout, which is how the collector collects it over
-ssh (`... --nonce "$FS_NONCE" --out -`).
+### `attest` — one attestation round
 
-### Notes
+```bash
+fs-tpm-attestor attest \
+  --collector   https://collector:9443 --server-pin <hex> \
+  --client-cert ./client.crt --client-key ./client.key \
+  --node-id     og-cm8100-0001 \
+  --pcrs        sha256:0,1,4,15 --ak-ctx 0x81010002
+# prints the EAR
+```
 
-- **Nonce, always the verifier's.** The attestor quotes with the nonce it is handed
-  and never invents one. The scheme fails closed if the quote's `ExtraData` is not
-  the session nonce.
+### `renew` — swap in a fresh credential over the live channel (no TPM)
+
+```bash
+fs-tpm-attestor renew \
+  --collector   https://collector:9443 --server-pin <hex> \
+  --client-cert ./client.crt --client-key ./client.key   # overwritten in place by default
+```
+
+### `quote` — standalone evidence producer (lab)
+
+The original one-shot quote, for lab use and smoke tests:
+
+```bash
+fs-tpm-attestor quote --node-id og-cm8100-0001 --nonce "<base64>" --out -
+```
+
+## Notes
+
+- **Nonce, always the verifier's.** The attestor quotes with the nonce the collector
+  relays from Veraison and never invents one; the scheme fails closed if the quote's
+  `ExtraData` is not the session nonce.
 - **Persisted AK.** `--ak-ctx` is a persistent handle (`tpm2_evictcontrol` the AK
   there at enrollment) or a context file, so the attestor survives reboots without
-  re-creating the key — and without touching the privacy-sensitive EK.
-- **PCR selection** feeds both the quote (`-l`) and the register read, so every
-  quoted PCR is in the bundle; the scheme re-derives the signed composite digest
-  from those values and fails binding if they disagree.
-- Read-only on the TPM, so running it from the unmeasured overlay shifts no PCR.
+  re-creating the key.
+- **Disposable credential.** The per-device cert is short-lived and renewable; if it
+  is revoked, re-run `enroll` — the hardware root of trust re-earns it unattended.
+- The quote is read-only on the TPM, so it shifts no PCR.

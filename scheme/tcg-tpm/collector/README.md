@@ -1,48 +1,73 @@
 # TCG-TPM collector
 
-The conveyer role: `fs-tpm-collector` carries a device's TPM evidence to Veraison
-over mutual TLS. It is deliberately separate from the [attestor](../attestor) that
-produces the evidence — the collector holds the network identity and knows where
-Veraison is; the attestor holds only the TPM.
+`fs-tpm-collector` is the connect-back gateway: an **mTLS server** that enrolls
+Opengear CM8100 devices and relays their TPM evidence to Veraison. Devices dial
+*in*; the collector holds the enrollment authority and the pin registry, and knows
+where Veraison is. The device holds only its TPM and its own key.
 
-What it does, in order:
+See [`../docs/connect-back-protocol.md`](../docs/connect-back-protocol.md) for the
+wire protocol and [`../docs/device-identity-and-enrollment.md`](../docs/device-identity-and-enrollment.md)
+for the trust model.
 
-1. open a challenge-response session (the verifier mints the nonce);
-2. run `--attestor-cmd` with the nonce in `$FS_NONCE` to obtain the evidence bundle
-   on that command's stdout;
-3. submit the bundle over mutual TLS, authenticating with the **per-device,
-   EK-bound client certificate** the public side pins (see [../admission](../admission));
-4. return the EAR.
+## What it does
 
-The attestor is reached through an opaque command, so "how do I reach the device"
-stays out of the collector and the attestor keeps no network role:
+One HTTPS listener, two client-cert tiers authorized per route (see
+[../admission](../admission)):
+
+**Enrollment** (`/v1/enroll/*`, bootstrap / IDevID client cert):
+1. `POST /v1/enroll/ek` — chain the device's EK cert to the ST TPM CA, optionally
+   check the EK against the endorsement inventory, and return a
+   [credential-activation](../credactivation) challenge.
+2. `POST /v1/enroll/activate` — verify the recovered secret (the AK is live on that
+   EK), sign the device's CSR into a per-device EK-bound cert, and pin it.
+
+**Attestation** (`/v1/attest/*`, per-device client cert, pinned):
+3. `GET /v1/attest/challenge` — open a Veraison session, return its nonce.
+4. `POST /v1/attest/evidence` — bind the bundle to the channel, relay the quote,
+   return the EAR.
+5. `POST /v1/attest/renew` — re-sign a fresh per-device cert from a new CSR; no
+   credential activation, because the live mTLS channel already proves the device
+   holds its key.
+
+`enroll_id` / `attest_id` are single-use, short-lived, and bound to the connection
+they were issued on. Every failure is fail-closed and emits a detection.
+
+## Run
 
 ```bash
 fs-tpm-collector \
-  --veraison-url https://WDL101:8443 \
-  --client-cert  ./pki/og-cm8100-0001.crt \   # the per-device credential, here on the collector
-  --client-key   ./pki/og-cm8100-0001.key \
-  --server-pin   <hex sha256 of server SPKI> \  # or --server-ca <pem>
-  --attestor-cmd 'ssh root@cm8100 fs-tpm-attestor --node-id og-cm8100-0001 --nonce "$FS_NONCE" --out -' \
-  --out ./evidence.cbor --ear-out ./result.jwt
+  --listen             :9443 \
+  --server-cert        ./pki/collector.crt  --server-key ./pki/collector.key \
+  --enrollment-ca-cert ./pki/enroll-ca.crt  --enrollment-ca-key ./pki/enroll-ca.key \
+  --bootstrap-ca-cert  ./pki/bootstrap-ca.crt \   # accepted on /v1/enroll
+  --st-ca-cert         ./pki/st-tpm-ca.crt \      # chains device EKs
+  --ek-allowlist       ./endorsed-eks.txt \       # the ODM/foundry inventory (omit = lab)
+  --pin-file           ./pins.json \
+  --veraison-url       https://WDL101:8443 \
+  --veraison-client-cert ./pki/collector-to-veraison.crt \
+  --veraison-client-key  ./pki/collector-to-veraison.key \
+  --veraison-pin       <hex sha256 of Veraison server SPKI> \  # or --veraison-ca <pem>
+  --cert-validity      72h
 ```
+
+Without `--ek-allowlist`, EK endorsement checking is **disabled** (lab only) and the
+collector logs a warning: a genuine ST TPM enrolls without the supply-chain check.
+`--veraison-pin` (SPKI SHA-256) is the "no other trust" path to Veraison;
+`--veraison-ca` verifies by CA bundle instead.
 
 ## Build
 
 ```bash
-make              # build for this host (the conveyer side)
-make GOOS=linux GOARCH=amd64   # or target the gateway explicitly
+make                            # build for this host
+make GOOS=linux GOARCH=amd64    # or target the gateway explicitly
 ```
 
-### Where the credential lives
+## Where the credential lives
 
-With the collector and attestor separated, the per-device mTLS credential lives
-with the **collector**, not the device: the collector conveys on the device's
-behalf. The binding still holds end to end — the cert is bound to the device's EK,
-the public side pins node-id → cert → EK, and it rejects (and reports a detection
-for) any channel whose certificate does not match the EK, or any bundle whose
-`node_id` does not match the channel identity. The evidence itself is endorsed by
-the device's TPM regardless of who conveys it.
-
-`--server-pin` (SPKI SHA-256) is the "no other trust" path; `--server-ca` verifies
-by CA bundle instead.
+The per-device, EK-bound mTLS credential is generated **on the device** and the
+device keeps the key — the collector only signs the CSR and pins the resulting cert
+and EK fingerprints, so it never holds a device private key. The binding holds end to
+end: the public side pins node-id → cert → EK and rejects (with a detection) any
+channel whose certificate does not match the pinned EK, or any bundle whose
+`node_id` does not match the channel identity. The credential is disposable — revoke
+it and the device re-enrolls off its hardware root of trust.
