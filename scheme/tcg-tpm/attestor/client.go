@@ -37,6 +37,7 @@ func runEnroll(args []string) error {
 	bootstrapKey := fs.String("bootstrap-key", "", "bootstrap/IDevID client key PEM (required)")
 	ekCert := fs.String("ek-cert", "", "device EK certificate, PEM or DER (required)")
 	ekCtx := fs.String("ek-ctx", "0x81010001", "EK context file or persistent handle for credential activation")
+	platform := fs.String("platform", "", "device platform / firmware class, e.g. opengear-cm8100/25.11.2 (optional)")
 	outKey := fs.String("out-key", "client.key", "where to write the issued client private key")
 	outCert := fs.String("out-cert", "client.crt", "where to write the issued client certificate")
 	_ = fs.Parse(args)
@@ -53,7 +54,7 @@ func runEnroll(args []string) error {
 	}
 	ag := newExecAgent(cc.quoteCfg(), *ekCtx, *ekCert)
 
-	keyPEM, certPEM, err := enrollFlow(ag, httpc, cc.collector)
+	keyPEM, certPEM, err := enrollFlow(ag, httpc, cc.collector, *platform)
 	if err != nil {
 		return err
 	}
@@ -136,7 +137,7 @@ func runRenew(args []string) error {
 
 // enrollFlow runs the enrollment handshake and returns the device's new client key
 // and the issued certificate.
-func enrollFlow(ag tpmAgent, httpc *http.Client, base string) (keyPEM, certPEM []byte, err error) {
+func enrollFlow(ag tpmAgent, httpc *http.Client, base, platform string) (keyPEM, certPEM []byte, err error) {
 	ekPEM, err := ag.EKCertPEM()
 	if err != nil {
 		return nil, nil, err
@@ -151,6 +152,7 @@ func enrollFlow(ag tpmAgent, httpc *http.Client, base string) (keyPEM, certPEM [
 		EKCertPEM: ekPEM,
 		AKPubPEM:  akPubPEM,
 		AKNameB64: base64.StdEncoding.EncodeToString(akName),
+		Platform:  platform,
 	}, &ekResp); err != nil {
 		return nil, nil, fmt.Errorf("enroll/ek: %w", err)
 	}

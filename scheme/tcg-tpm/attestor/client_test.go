@@ -52,9 +52,13 @@ func writeJSON(t *testing.T, w http.ResponseWriter, v any) {
 func TestEnrollFlow(t *testing.T) {
 	ag := &fakeAgent{recovered: []byte("the-secret")}
 	var gotActivate wire.EnrollActivateRequest
+	var gotPlatform string
 
 	mux := http.NewServeMux()
 	mux.HandleFunc(wire.PathEnrollEK, func(w http.ResponseWriter, r *http.Request) {
+		var req wire.EnrollEKRequest
+		_ = json.Unmarshal(mustReadAll(r.Body), &req)
+		gotPlatform = req.Platform
 		writeJSON(t, w, wire.EnrollEKResponse{
 			EnrollID:      "e1",
 			CredBlobB64:   base64.StdEncoding.EncodeToString([]byte("CRED")),
@@ -69,7 +73,7 @@ func TestEnrollFlow(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	keyPEM, certPEM, err := enrollFlow(ag, ts.Client(), ts.URL)
+	keyPEM, certPEM, err := enrollFlow(ag, ts.Client(), ts.URL, "opengear-cm8100/25.11.2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +95,9 @@ func TestEnrollFlow(t *testing.T) {
 	}
 	if gotActivate.EnrollID != "e1" || gotActivate.CSRPEM == "" {
 		t.Fatalf("activate request incomplete: %+v", gotActivate)
+	}
+	if gotPlatform != "opengear-cm8100/25.11.2" {
+		t.Fatalf("platform not sent to enroll/ek: %q", gotPlatform)
 	}
 }
 
@@ -172,7 +179,7 @@ func TestFlow_SurfacesDetection(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	_, _, err := enrollFlow(ag, ts.Client(), ts.URL)
+	_, _, err := enrollFlow(ag, ts.Client(), ts.URL, "")
 	if err == nil {
 		t.Fatal("expected an error")
 	}

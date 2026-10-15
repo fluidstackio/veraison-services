@@ -27,6 +27,9 @@ type Entry struct {
 	EKSHA256 string `json:"ek_sha256"`
 	// AKSHA256 optionally records the AK SPKI fingerprint for cross-reference.
 	AKSHA256 string `json:"ak_sha256,omitempty"`
+	// Platform is the device-reported platform / firmware class
+	// (e.g. opengear-cm8100/25.11.2), recorded at enrollment. Informational.
+	Platform string `json:"platform,omitempty"`
 	// NotAfter optionally records the client cert expiry, RFC3339.
 	NotAfter string `json:"not_after,omitempty"`
 	// EnrolledAt is when the pin was written, RFC3339.

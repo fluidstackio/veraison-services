@@ -26,6 +26,9 @@ type IssueParams struct {
 	EKPub crypto.PublicKey
 	// AKPub optionally records the AK fingerprint in the pin for cross-reference.
 	AKPub crypto.PublicKey
+	// Platform is the device-reported platform / firmware class, recorded in the
+	// pin. Informational.
+	Platform string
 	// CACert / CAKey sign the client certificate (the enrollment CA).
 	CACert *x509.Certificate
 	CAKey  crypto.Signer
@@ -71,6 +74,7 @@ func IssueClientCert(p IssueParams) (*IssuedClient, error) {
 	if err != nil {
 		return nil, err
 	}
+	entry.Platform = p.Platform
 
 	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
@@ -99,6 +103,9 @@ type CSRIssueParams struct {
 	EKPub crypto.PublicKey
 	// AKPub optionally records the AK fingerprint in the pin.
 	AKPub crypto.PublicKey
+	// Platform is the device-reported platform / firmware class, recorded in the
+	// pin. Informational.
+	Platform string
 	// CACert / CAKey sign the client certificate (the enrollment CA).
 	CACert *x509.Certificate
 	CAKey  crypto.Signer
@@ -140,6 +147,7 @@ func SignClientCSR(p CSRIssueParams) (*IssuedCert, error) {
 	if err != nil {
 		return nil, err
 	}
+	entry.Platform = p.Platform
 	return &IssuedCert{
 		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
 		Cert:    cert,
@@ -162,6 +170,9 @@ type RenewParams struct {
 	EKSHA256 string
 	// AKSHA256 optionally carries the AK fingerprint through to the new pin.
 	AKSHA256 string
+	// Platform carries the device's platform / firmware class through to the new
+	// pin (from the existing pin), so renewal does not drop it.
+	Platform string
 	// CACert / CAKey sign the client certificate (the enrollment CA).
 	CACert *x509.Certificate
 	CAKey  crypto.Signer
@@ -184,6 +195,7 @@ func RenewClientCSR(p RenewParams) (*IssuedCert, error) {
 	if err != nil {
 		return nil, err
 	}
+	entry.Platform = p.Platform
 	return &IssuedCert{
 		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
 		Cert:    cert,

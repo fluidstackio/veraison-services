@@ -59,6 +59,7 @@ type collector struct {
 // single-use and bound to the connection it was issued on.
 type pendingEnroll struct {
 	nodeID    string
+	platform  string
 	ekPub     crypto.PublicKey
 	akPub     crypto.PublicKey
 	challenge *credactivation.Challenge
@@ -195,6 +196,7 @@ func (c *collector) handleEnrollEK(w http.ResponseWriter, r *http.Request, leaf 
 	}
 	c.pending.Store(id, &pendingEnroll{
 		nodeID:    nodeID,
+		platform:  req.Platform,
 		ekPub:     ekPub,
 		akPub:     akPub,
 		challenge: ch,
@@ -264,6 +266,7 @@ func (c *collector) handleEnrollActivate(w http.ResponseWriter, r *http.Request,
 		CSR:      csr,
 		EKPub:    pe.ekPub,
 		AKPub:    pe.akPub,
+		Platform: pe.platform,
 		CACert:   c.enrollmentCA,
 		CAKey:    c.enrollmentKey,
 		Validity: c.certValidity,
@@ -386,6 +389,7 @@ func (c *collector) handleAttestRenew(w http.ResponseWriter, r *http.Request, le
 		CSR:      csr,
 		EKSHA256: entry.EKSHA256,
 		AKSHA256: entry.AKSHA256,
+		Platform: entry.Platform,
 		CACert:   c.enrollmentCA,
 		CAKey:    c.enrollmentKey,
 		Validity: c.certValidity,

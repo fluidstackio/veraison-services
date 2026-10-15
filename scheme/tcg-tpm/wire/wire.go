@@ -44,6 +44,9 @@ type EnrollEKRequest struct {
 	AKPubPEM string `json:"ak_pub_pem"`
 	// AKNameB64 is the AK's raw TPM name (alg||digest), standard base64.
 	AKNameB64 string `json:"ak_name_b64"`
+	// Platform is the device-reported platform / firmware class
+	// (e.g. opengear-cm8100/25.11.2). Optional; informational, pinned at enrollment.
+	Platform string `json:"platform,omitempty"`
 }
 
 // EnrollEKResponse is the 200 body of POST /v1/enroll/ek: the credential-

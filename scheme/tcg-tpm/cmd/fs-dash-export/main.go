@@ -24,10 +24,11 @@ import (
 	"github.com/veraison/services/scheme/tcg-tpm/events"
 )
 
-func parseFlags(eventsPath, pinsPath, outDir *string, days, recent *int) {
+func parseFlags(eventsPath, pinsPath, outDir, dbOut *string, days, recent *int) {
 	flag.StringVar(eventsPath, "events", "", "collector --events-file JSONL log (required)")
 	flag.StringVar(pinsPath, "pins", "", "collector pin registry JSON, for credential expiry (optional)")
 	flag.StringVar(outDir, "out", ".", "directory to write the five dataset JSON files into")
+	flag.StringVar(dbOut, "db-out", "", "if set, also write {rows,updated} documents here for the db-backed dashboard")
 	flag.IntVar(days, "days", 14, "number of days in the activity window")
 	flag.IntVar(recent, "recent", 20, "number of recent interactions in the events feed")
 	flag.Parse()
@@ -51,9 +52,10 @@ func run() error {
 	eventsPath := ""
 	pinsPath := ""
 	outDir := "."
+	dbOut := ""
 	days := 14
 	recent := 20
-	parseFlags(&eventsPath, &pinsPath, &outDir, &days, &recent)
+	parseFlags(&eventsPath, &pinsPath, &outDir, &dbOut, &days, &recent)
 
 	if eventsPath == "" {
 		return fmt.Errorf("--events is required")
@@ -85,6 +87,36 @@ func run() error {
 		}
 	}
 	fmt.Printf("wrote 5 datasets to %s from %d events\n", outDir, len(evs))
+
+	if dbOut != "" {
+		if err := writeDBDocs(dbOut, ds); err != nil {
+			return err
+		}
+		fmt.Printf("wrote db documents to %s\n", dbOut)
+	}
+	return nil
+}
+
+// writeDBDocs writes one {rows, updated} document per collection for the db-backed
+// dashboard; the bridge pushes these to the artifact database (collection "data").
+func writeDBDocs(dir string, ds datasets) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	docs := map[string]any{
+		"meta":       map[string]any{"title": "Veraison Attestation Monitor", "updated": now},
+		"activity":   map[string]any{"rows": ds.activity, "updated": now},
+		"tiers":      map[string]any{"rows": ds.tiers, "updated": now},
+		"detections": map[string]any{"rows": ds.detections, "updated": now},
+		"devices":    map[string]any{"rows": ds.devices, "updated": now},
+		"events":     map[string]any{"rows": ds.feed, "updated": now},
+	}
+	for name, v := range docs {
+		if err := writeJSON(filepath.Join(dir, name+".json"), v); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -256,8 +288,13 @@ func aggregate(evs []events.Event, reg *admission.Registry, now time.Time, days,
 			row.Detections = s.dets
 		}
 		if reg != nil {
-			if e, ok := reg.ByNodeID(id); ok && e.NotAfter != "" {
-				row.CertExpires = e.NotAfter
+			if e, ok := reg.ByNodeID(id); ok {
+				if e.NotAfter != "" {
+					row.CertExpires = e.NotAfter
+				}
+				if e.Platform != "" {
+					row.Platform = e.Platform
+				}
 			}
 		}
 		ds.devices = append(ds.devices, row)
