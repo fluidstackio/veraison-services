@@ -1,16 +1,24 @@
-# TCG-TPM connect-back protocol (design, for review)
+# TCG-TPM connect-back protocol (design)
 
-Status: **draft for review** — no code changes yet. This specifies the
+Status: **decisions locked** — one open question remains (§9). This specifies the
 device↔collector connect-back model before we build it, per the decision to lock
 the interface first.
 
 Decisions this encodes:
+- **mTLS throughout**, in two cert tiers: a **bootstrap cert** (bootstrap CA,
+  enroll endpoints only) carries the device from ZTP into enrollment; a
+  **per-device EK-bound cert** (enrollment CA, attest endpoints only) carries it
+  through routine attestation. The device **pins the collector's server SPKI**.
 - **Credential activation runs at enrollment only.** Routine attestation trusts
-  the AK trust anchor provisioned at enrollment and does quote→verify.
+  the AK trust anchor provisioned at enrollment and does quote→verify. The
+  bootstrap cert does **not** replace it — EK chain + credential activation remain
+  the only proof of TPM residency.
 - **EK is verified by ST-CA chain + pinned hash** (two independent checks).
-- **The device is the mTLS client and dials the collector.** The per-device,
-  EK-bound client certificate and its key live **on the device**; the collector
-  holds the server cert, the enrollment CA, the ST TPM CA, and the pin registry.
+- **The server holds the binding** `node-id → {client certFP, EK hash}` (the
+  `admission` pin registry), written at enrollment and enforced on every channel.
+- **The device is the mTLS client and dials the collector.** Its client keys live
+  **on the device**; the collector holds the server cert, the bootstrap and
+  enrollment CAs, the ST TPM CA, and the pin registry.
 
 ## 1. Roles and trust
 
@@ -18,7 +26,8 @@ Decisions this encodes:
   device (attestor)                     collector (gateway)                 Veraison
   ────────────────                      ───────────────────                 ────────
   TPM: EK (ST-certified),               mTLS SERVER                         provisioning :9443
-       AK (persistent handle)           enrollment CA (signs client certs)  verification  :8443
+       AK (persistent handle)           bootstrap CA (signs enroll certs)   verification  :8443
+  bootstrap client cert (ZTP)           enrollment CA (signs device certs)
   per-device client cert + key          ST TPM CA (to chain EKs)
        (EK-bound; on device)            pin registry (node→certFP,EK hash)
   tpm2-tools                            server cert + key
@@ -28,6 +37,10 @@ Decisions this encodes:
 Trust assumptions:
 - The **EK** is the root of device identity: an ST-certified key whose cert
   chains to the STMicro TPM CA. Verifying that chain proves a genuine ST TPM.
+- The **bootstrap cert** is foundry's per-device assertion that node X is expected
+  to enroll. It is a bearer credential, **not** TPM-bound: on its own it opens the
+  enroll channel and nothing more. The device's TPM identity is still established
+  by the EK chain + credential activation inside that channel.
 - The **AK** signs quotes. Credential activation at enrollment proves the AK
   resides on the same TPM as the EK; after that, the AK public key provisioned to
   Veraison is the trust anchor and the EK is not needed per-attestation.
@@ -43,10 +56,12 @@ Trust assumptions:
 |---|---|---|---|
 | EK cert + EK | device TPM | STMicro (factory) | identity root; AK binding; enrollment auth |
 | AK (persistent) | device TPM | device, bound to EK at enrollment | signing quotes |
+| bootstrap client cert + key | device | collector's bootstrap CA (rendered from foundry at ZTP) | mTLS client auth (enrollment only) |
 | per-device client cert | device | collector's enrollment CA, EK-bound SANs | mTLS client auth (attestation) |
 | client key | device (generated on device) | device | mTLS client auth; never leaves the device |
-| server cert | collector | an infra CA or self-signed, pinned by devices | mTLS server auth |
-| enrollment CA | collector | offline/root | signs client certs |
+| server cert | collector | an infra CA or self-signed, pinned by devices (SPKI) | mTLS server auth |
+| bootstrap CA | collector | offline/root | signs bootstrap certs; accepted only on enroll endpoints |
+| enrollment CA | collector | offline/root | signs per-device certs; accepted only on attest endpoints |
 | ST TPM CA | collector | STMicro | chain EK certs |
 | pin registry | collector | written at enrollment | node→certFP + known-good EK hash |
 | AK trust anchor + golden PCRs | Veraison | CoRIM at enrollment | quote appraisal |
@@ -62,26 +77,32 @@ HTTP/1.1 over TLS 1.3, device = HTTP client (dials the collector). Bodies:
 - certificates/CSRs: PEM
 - evidence bundle: CBOR (`application/vnd.fluidstack.tcg-tpm-evidence+cbor`)
 
-Two phases on two different TLS postures:
+**mTLS throughout** — the device always presents a client cert and always pins the
+collector's server SPKI. Two cert tiers, told apart by **issuing CA and endpoint**;
+the collector's `ServerTLSConfig` trusts both CAs and authorizes each route by
+which CA signed the presented leaf:
 
-- **Enrollment** — one-way TLS (device verifies the collector by **server pin**;
-  the device has no client cert yet). Authentication of the *device* comes from
-  EK-chain validation + credential activation, gated by a human approval for a
-  first-seen device. Endpoints under `/v1/enroll/`.
-- **Attestation** — mutual TLS; the device presents its per-device client cert and
-  the collector runs the `admission` checks (pin + EK-binding, detections).
-  Endpoints under `/v1/attest/`.
+- **Enrollment** — the device presents its **bootstrap cert** (bootstrap CA),
+  accepted only under `/v1/enroll/`. The bootstrap cert authenticates the *channel*
+  as a foundry-expected device; the device's *TPM identity* is still established by
+  EK-chain validation + credential activation inside the channel.
+- **Attestation** — the device presents its **per-device EK-bound cert**
+  (enrollment CA), accepted only under `/v1/attest/`; the collector runs the
+  `admission` checks (pin + EK-binding, detections).
 
 ## 4. Enrollment flow (once per device)
 
 ```
  device                                   collector                         Veraison
-   │                                          │                                 │
+   │ mTLS connect (bootstrap client cert)     │                                 │
+   │─────────────────────────────────────────▶ 0. chain bootstrap cert →        │
+   │                                          │    bootstrap CA; read node-id    │
+   │                                          │    SAN (fail → detection, 403)   │
    │ 1. POST /v1/enroll/ek                     │                                 │
    │    {ek_cert, ak_pub, ak_name}            │                                 │
    │─────────────────────────────────────────▶ 2. chain ek_cert → ST CA        │
    │                                          │    (fail → detection, 403)      │
-   │                                          │    new EK? → HUMAN GATE          │
+   │                                          │    new EK? → HUMAN GATE (§9)     │
    │                                          │ 3. makecredential(ek_pub,ak_name)│
    │   {enroll_id, cred_blob, secret_blob}    │    → challenge bound to AK+EK    │
    │◀─────────────────────────────────────────│                                 │
@@ -92,29 +113,41 @@ Two phases on two different TLS postures:
    │    {enroll_id, recovered_secret, csr}     │                                 │
    │─────────────────────────────────────────▶ 6. recovered_secret == secret ?  │
    │                                          │    (fail → detection, 403)      │
-   │                                          │ 7. provision CoRIM ─────────────▶ submit
-   │                                          │    (AK anchor + golden PCRs)     │ 200
+   │                                          │    node-id(bootstrap) == node    │
+   │                                          │    bound to EK? (foundry truth;  │
+   │                                          │    mismatch → detection, 403)    │
+   │                                          │ 7. provision CoRIM: AK anchor ──▶ submit
+   │                                          │    (refvals already present)     │ 200
    │                                          │ 8. sign CSR → client cert        │
    │                                          │    (EK-bound SANs, set by us)    │
    │                                          │    write pin (certFP, EK hash)   │
    │   {client_cert}                          │                                 │
    │◀─────────────────────────────────────────│                                 │
-   │ 9. store client_cert beside its key       │                                 │
+   │ 9. store client_cert; drop the bootstrap  │                                 │
+   │    cert for all future attestation        │                                 │
 ```
 
 Notes:
+- **Step 0 bootstrap channel**: the device opens enrollment over mTLS with its
+  foundry-rendered bootstrap cert; the collector accepts bootstrap-CA leaves only
+  on `/v1/enroll/` and reads the node-id from its SAN. This authenticates the
+  *channel*, not the TPM.
 - **Step 2 EK verification = ST-CA chain + record the known-good EK hash.** The
   hash becomes the pinned value for the device; from here on the pin is the
   known-good, so later checks need no CA walk.
-- **Step 2 human gate**: a first-seen EK is held for human approval before any
-  cert is issued (anti-rogue; runbook §07). A re-enrollment of a known EK can be
-  automatic.
+- **Step 2 human gate**: whether a first-seen EK is held for human approval is the
+  one open policy call — see §9. The bootstrap cert already makes this a
+  foundry-expected device.
+- **Step 6 node-id cross-check**: the node-id claimed by the bootstrap cert must
+  equal the node the EK is being bound to (foundry is the source of truth), so an
+  EK presented on the wrong node's channel is rejected.
 - **Credential activation (3–6)** is the only place the EK is *used*. `make`
   side is pure crypto over the EK public key (e.g. go-tpm `credactivation`), so
   the collector needs no TPM.
-- **Golden PCRs** (step 7) may instead be provisioned per firmware release by the
-  existing `provisioning/provision.sh`; enrollment then provisions only the AK
-  anchor. Either way Veraison holds them before first attestation.
+- **Golden PCRs**: provisioned per firmware release by `provisioning/provision.sh`
+  (a property of the firmware class, shared fleet-wide); enrollment provisions only
+  the per-device AK anchor and **fail-closes if the target class has no reference
+  values yet**, so no device onboards straight into `warning`.
 
 ## 5. Attestation flow (every admission)
 
@@ -152,19 +185,26 @@ Notes:
   device cannot submit another device's evidence over its own channel.
 - The quote itself is what the TCG-TPM scheme appraises (nonce freshness, PCR
   binding, golden match) — unchanged.
+- **Cert renewal, not re-enrollment.** The per-device cert has a finite TTL; the
+  device refreshes it over its live mTLS channel via `POST /v1/attest/renew`
+  (a lightweight re-CSR for the EK already bound to the channel), so routine
+  renewal never re-runs credential activation or touches the EK. See §9 lifetimes.
 
 ## 6. Endpoints
 
-Enrollment (one-way TLS, server pinned by device):
+Enrollment (mTLS, **bootstrap** client cert; server SPKI pinned by device):
 - `POST /v1/enroll/ek` → body `{ek_cert_pem, ak_pub_pem, ak_name_b64}`;
   resp `{enroll_id, cred_blob_b64, secret_blob_b64}` or `403 {detection}`.
 - `POST /v1/enroll/activate` → body `{enroll_id, recovered_secret_b64, csr_pem}`;
   resp `{client_cert_pem}` or `403 {detection}`.
 
-Attestation (mTLS, per-device client cert):
+Attestation (mTLS, **per-device** client cert):
 - `GET  /v1/attest/challenge` → resp `{attest_id, nonce_b64}`.
 - `POST /v1/attest/evidence` (query `attest_id`), body = CBOR bundle;
   resp `{ear, tier}` or `409 {detection}`.
+- `POST /v1/attest/renew` → body `{csr_pem}`; resp `{client_cert_pem}` or
+  `403 {detection}`. Re-signs a fresh per-device cert for the EK already bound to
+  this channel; no credential activation.
 
 All failures are **fail-closed**: no cert issued, no EAR returned, a detection
 emitted. `enroll_id` / `attest_id` are short-lived, single-use, and bound to the
@@ -176,9 +216,11 @@ Reuse `admission.Detection`, plus enrollment-phase kinds:
 
 | Kind | Where | Meaning |
 |---|---|---|
+| `bootstrap-cert-invalid` | enroll §0 | client cert does not chain to the bootstrap CA |
 | `ek-chain-invalid` | enroll §2 | EK cert does not chain to the ST TPM CA |
 | `ek-unknown` (gated) | enroll §2 | first-seen EK — held for human approval, not a failure |
 | `credential-activation-failed` | enroll §6 | recovered secret ≠ challenge → AK not on this EK |
+| `node-id-claim-mismatch` | enroll §6 | bootstrap cert node-id ≠ node-id bound to the EK |
 | `malformed-client-cert` | attest A | no node-id / EK SAN |
 | `unpinned-client` | attest A | client cert for an un-enrolled node |
 | `credential-mismatch` | attest A | not the pinned client credential |
@@ -196,29 +238,70 @@ Reused as-is:
 
 New / changed:
 - **collector** becomes an **mTLS server** (HTTP service) exposing §6, built on
-  `admission.ServerTLSConfig`; it keeps its Veraison client for session/submit and
-  gains the enrollment endpoints + credential-activation (`make` side). It is no
+  `admission.ServerTLSConfig` extended to **trust two client CAs and authorize per
+  endpoint by issuing CA** (bootstrap → `/v1/enroll/`, enrollment → `/v1/attest/`).
+  It keeps its Veraison client for session/submit and gains the enrollment
+  endpoints + credential-activation (`make` side) and `/v1/attest/renew`. It is no
   longer an ssh-driven, Veraison-client CLI.
-- **attestor** becomes a **connect-back client**: dials the collector, presents
-  the client cert (attestation) or runs the enroll handshake, and answers
-  `tpm2_quote` / `tpm2_activatecredential` requests. It gains client-key +
-  CSR generation at enrollment.
+- **attestor** becomes a **connect-back client**: dials the collector over mTLS
+  (bootstrap cert at enrollment, per-device cert at attestation), runs the enroll
+  handshake, and answers `tpm2_quote` / `tpm2_activatecredential`. It gains
+  client-key + CSR generation at enrollment and re-CSR at renewal.
 - **credential activation** is new (`make` on the collector via go-tpm
   `credactivation`; `activate` on the device via tpm2-tools).
+- **bootstrap PKI** is new: a bootstrap CA on the collector, and per-device
+  bootstrap certs minted at ZTP (foundry-rendered overlay). The node-id
+  cross-check (§4 step 6) ties the bootstrap identity to the enrolled EK.
 - `attest.sh` is retired in favour of the two daemons (a thin dev harness can
   remain for lab use).
 
-## 9. Open questions
+## 9. Decisions and the open question
 
-1. **Enrollment transport**: one-way TLS + EK/credential-activation auth + human
-   gate (as speced), or a short-lived **bootstrap client cert** so even enrollment
-   is mTLS? The former avoids a bootstrap PKI; the latter is uniform.
-2. **Server pin distribution**: how does the device learn the collector's server
-   SPKI pin at factory/ZTP time? (Baked into the overlay config, presumably.)
-3. **Golden PCRs**: provision at enrollment, or keep them a separate per-firmware
-   CI step (`provision.sh`) and have enrollment do only the AK anchor?
-4. **attest_id/session lifetime** and re-attestation cadence (credential TTL <
-   re-attest interval so a silent device ages out).
-5. **PEP boundary**: does the collector itself make the admission decision (verify
-   EAR, flip foundry/tailnet state), or hand the EAR to a separate PEP? This spec
-   stops at returning the EAR.
+Resolved:
+1. **Transport** — mTLS throughout, with a **bootstrap cert** for enrollment and a
+   per-device EK-bound cert for attestation (§3). We accept running a bootstrap CA
+   for the uniform posture and a server-authoritative client↔device binding from
+   first contact.
+2. **Server pin** — the device pins the collector's server **SPKI** (survives leaf
+   rotation), baked into the ZTP overlay. Carry two pins across a key rotation:
+   ship the new pin in the overlay *before* rotating the key.
+3. **Golden PCRs** — provisioned per firmware release by `provisioning/provision.sh`
+   (they are a property of the firmware class, shared fleet-wide). Enrollment
+   provisions only the per-device AK anchor and **fail-closes if the target class
+   has no reference values yet**, so no device onboards straight into `warning`.
+4. **Lifetimes** — `enroll_id`/`attest_id` are single-use, connection-bound,
+   60–120 s. The per-device cert TTL is **a small multiple of the re-attest
+   interval** (e.g. re-attest 15 min, cert TTL 24–72 h): one missed attestation
+   never drops a healthy device, but sustained silence ages it out. Routine refresh
+   is `POST /v1/attest/renew` (re-CSR over the live channel, no EK). The bootstrap
+   cert TTL is finite and foundry-renewable, sized to the ZTP→enroll window.
+   *(This supersedes the earlier "credential TTL < re-attest interval" note, which
+   had the inequality backwards — a cert expiring faster than the re-attest cycle
+   would always be expired.)*
+5. **PEP boundary** — the collector stays a pure PDP/relay: it returns the signed
+   EAR + tier and nothing more. A **separate PEP** independently verifies the EAR
+   signature and owns the foundry/tailnet state writes. This spec stops at the EAR.
+
+**Bootstrap cert granularity** — per-device, rendered from foundry (not a single
+fleet-shared cert): foundry already renders the overlay per device, and it lets the
+collector reject an EK presented on the wrong node's channel (§4 step 6).
+
+### Open
+
+**Does foundry authorization replace the human gate for first enrollment?** The
+bootstrap cert is foundry's per-device assertion that node X should enroll, and
+enrollment already proves a genuine ST TPM (EK chain) with the AK resident on it
+(credential activation). So a first-seen EK arriving on a valid, foundry-issued
+bootstrap cert *for its own node-id* is already strongly authorized. Two ways to
+go:
+
+- **Drop the gate** — zero-touch ZTP; foundry issuing the bootstrap cert *is* the
+  authorization. Simpler onboarding, no human in the loop.
+- **Keep the gate** — defense in depth. The bootstrap cert is a non-TPM-bound
+  bearer credential, so a leaked bootstrap cert *plus* an unexpected genuine ST TPM
+  would otherwise self-enroll; a human TOFU approval on first-seen EKs is the
+  backstop (runbook §07).
+
+This only affects step 2's gate, not the rest of the flow. Deferred to
+implementation (not blocking the interface): bootstrap key storage on the device
+(overlay file vs TPM-resident) and bootstrap cert revocation/rotation mechanics.
