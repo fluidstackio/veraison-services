@@ -22,6 +22,7 @@ type flags struct {
 
 	pinFile     string
 	ekAllowlist string
+	eventsFile  string
 
 	veraisonURL        string
 	veraisonClientCert string
@@ -45,6 +46,7 @@ func parseFlags() *flags {
 	flag.StringVar(&f.stCACert, "st-ca-cert", "", "ST TPM CA PEM, to chain device EK certs (required)")
 	flag.StringVar(&f.pinFile, "pin-file", "pins.json", "pin registry JSON")
 	flag.StringVar(&f.ekAllowlist, "ek-allowlist", "", "optional file of endorsed EK sha-256 fingerprints, one per line (the ODM/foundry inventory); omit to disable (lab)")
+	flag.StringVar(&f.eventsFile, "events-file", "", "optional JSONL interaction log for the dashboard; omit to keep events in memory only")
 	flag.StringVar(&f.veraisonURL, "veraison-url", "", "Veraison verification base URL (required)")
 	flag.StringVar(&f.veraisonClientCert, "veraison-client-cert", "", "collector's client cert to Veraison, PEM (required)")
 	flag.StringVar(&f.veraisonClientKey, "veraison-client-key", "", "collector's client key to Veraison, PEM (required)")

@@ -22,6 +22,7 @@ import (
 	"github.com/veraison/services/scheme/tcg-tpm/admission"
 	"github.com/veraison/services/scheme/tcg-tpm/bundle"
 	"github.com/veraison/services/scheme/tcg-tpm/credactivation"
+	"github.com/veraison/services/scheme/tcg-tpm/events"
 	"github.com/veraison/services/scheme/tcg-tpm/wire"
 )
 
@@ -48,6 +49,7 @@ type collector struct {
 	regMu    sync.Mutex
 	verifier *admission.Verifier
 	veraison *veraisonClient
+	events   *events.Recorder
 
 	pending sync.Map // enroll_id -> *pendingEnroll
 	attests sync.Map // attest_id -> *pendingAttest
@@ -276,6 +278,10 @@ func (c *collector) handleEnrollActivate(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	log.Printf("enrolled %s (ek %s)", pe.nodeID, ic.Entry.EKSHA256)
+	c.record(events.Event{
+		NodeID: pe.nodeID, Phase: events.PhaseEnroll, Action: events.ActionEnrollActivate,
+		Result: events.ResultOK, Detail: "enrolled",
+	})
 	writeJSON(w, http.StatusOK, wire.CertResponse{ClientCertPEM: string(ic.CertPEM)})
 }
 
@@ -339,13 +345,18 @@ func (c *collector) handleAttestEvidence(w http.ResponseWriter, r *http.Request,
 		writeErr(w, http.StatusBadGateway, nil, fmt.Sprintf("submitting to verifier: %v", err))
 		return
 	}
+	tier := events.TierFromEAR(ear)
+	c.record(events.Event{
+		NodeID: b.NodeID, Phase: events.PhaseAttest, Action: events.ActionAttestEvidence,
+		Result: events.ResultOK, Tier: tier, Detail: tier,
+	})
 	// The EAR is passed through verbatim. If the verifier returned something that is
 	// not itself JSON (e.g. a bare JWT), wrap it as a JSON string so the response
 	// stays well-formed.
 	if !json.Valid(ear) {
 		ear, _ = json.Marshal(string(ear))
 	}
-	writeJSON(w, http.StatusOK, wire.EvidenceResponse{EAR: ear})
+	writeJSON(w, http.StatusOK, wire.EvidenceResponse{EAR: ear, Tier: tier})
 }
 
 // handleAttestRenew: re-sign a per-device cert from a fresh CSR, reusing the EK
@@ -388,7 +399,34 @@ func (c *collector) handleAttestRenew(w http.ResponseWriter, r *http.Request, le
 		return
 	}
 	log.Printf("renewed %s", nodeID)
+	c.record(events.Event{
+		NodeID: nodeID, Phase: events.PhaseRenew, Action: events.ActionAttestRenew,
+		Result: events.ResultOK, Detail: "renewed",
+	})
 	writeJSON(w, http.StatusOK, wire.CertResponse{ClientCertPEM: string(ic.CertPEM)})
+}
+
+// record appends an interaction event, if a recorder is configured.
+func (c *collector) record(e events.Event) {
+	if c.events != nil {
+		c.events.Record(e)
+	}
+}
+
+// recordDetection turns a security detection into an interaction event, mapping the
+// detection kind to the phase and action it occurred in.
+func (c *collector) recordDetection(d admission.Detection) {
+	phase, action := events.PhaseAttest, events.ActionAttestEvidence
+	switch d.Kind {
+	case admission.DetectBootstrapCertInvalid, admission.DetectEKChainInvalid, admission.DetectEKNotEndorsed:
+		phase, action = events.PhaseEnroll, events.ActionEnrollEK
+	case admission.DetectCredentialActivationFailed, admission.DetectNodeIDClaimMismatch:
+		phase, action = events.PhaseEnroll, events.ActionEnrollActivate
+	}
+	c.record(events.Event{
+		NodeID: d.NodeID, Phase: phase, Action: action,
+		Result: events.ResultRejected, Detail: string(d.Kind),
+	})
 }
 
 // pin records a device's credential, serializing registry writes.

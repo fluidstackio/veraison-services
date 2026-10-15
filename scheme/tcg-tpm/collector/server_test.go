@@ -27,6 +27,7 @@ import (
 
 	"github.com/veraison/services/scheme/tcg-tpm/admission"
 	"github.com/veraison/services/scheme/tcg-tpm/bundle"
+	"github.com/veraison/services/scheme/tcg-tpm/events"
 	"github.com/veraison/services/scheme/tcg-tpm/wire"
 )
 
@@ -179,6 +180,7 @@ type testEnv struct {
 	enrollKey    *ecdsa.PrivateKey
 	stCA         *x509.Certificate
 	stKey        *ecdsa.PrivateKey
+	rec          *events.Recorder
 }
 
 func setup(t *testing.T) *testEnv {
@@ -191,6 +193,7 @@ func setup(t *testing.T) *testEnv {
 
 	reg := admission.NewRegistry()
 	fv := fakeVeraison(t)
+	rec, _ := events.NewRecorder("", 100)
 
 	enrollPool := x509.NewCertPool()
 	enrollPool.AddCert(enrollCA)
@@ -212,6 +215,7 @@ func setup(t *testing.T) *testEnv {
 		regPath:       filepath.Join(t.TempDir(), "pins.json"),
 		verifier:      admission.NewVerifier(reg, nil),
 		veraison:      &veraisonClient{http: fv.Client(), base: fv.URL},
+		events:        rec,
 	}
 
 	srv := httptest.NewUnstartedServer(c.handler())
@@ -224,7 +228,7 @@ func setup(t *testing.T) *testEnv {
 
 	serverCAPool := x509.NewCertPool()
 	serverCAPool.AddCert(serverCA)
-	return &testEnv{c, srv, serverCAPool, bootstrapCA, bootstrapKey, enrollCA, enrollKey, stCA, stKey}
+	return &testEnv{c, srv, serverCAPool, bootstrapCA, bootstrapKey, enrollCA, enrollKey, stCA, stKey, rec}
 }
 
 func (e *testEnv) client(cert tls.Certificate) *http.Client {
@@ -412,6 +416,12 @@ func TestAttest_Flow(t *testing.T) {
 	er := decode[wire.EvidenceResponse](t, resp2)
 	if len(er.EAR) == 0 {
 		t.Fatalf("empty EAR")
+	}
+
+	// The interaction was recorded for the dashboard.
+	rec := e.rec.Recent(10)
+	if len(rec) == 0 || rec[0].Action != events.ActionAttestEvidence || rec[0].NodeID != "og-att" {
+		t.Fatalf("attestation not recorded: %+v", rec)
 	}
 }
 

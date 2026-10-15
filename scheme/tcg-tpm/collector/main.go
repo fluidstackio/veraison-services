@@ -29,6 +29,7 @@ import (
 	"strings"
 
 	"github.com/veraison/services/scheme/tcg-tpm/admission"
+	"github.com/veraison/services/scheme/tcg-tpm/events"
 )
 
 func main() {
@@ -84,6 +85,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	rec, err := events.NewRecorder(f.eventsFile, 1000)
+	if err != nil {
+		return err
+	}
+	defer rec.Close()
 
 	c := &collector{
 		enrollmentCA:  enrollCA,
@@ -98,9 +104,11 @@ func run() error {
 		reg:           reg,
 		regPath:       f.pinFile,
 		veraison:      vc,
+		events:        rec,
 	}
 	c.verifier = admission.NewVerifier(reg, func(d admission.Detection) {
 		log.Printf("DETECTION %s", d.Error())
+		c.recordDetection(d)
 	})
 
 	// Accept client certs chaining to either the bootstrap or the enrollment CA;

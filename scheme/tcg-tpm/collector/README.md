@@ -55,6 +55,22 @@ collector logs a warning: a genuine ST TPM enrolls without the supply-chain chec
 `--veraison-pin` (SPKI SHA-256) is the "no other trust" path to Veraison;
 `--veraison-ca` verifies by CA bundle instead.
 
+## Dashboard feed
+
+With `--events-file`, the collector appends every interaction (enrol, attest,
+renew, and each detection) to an append-only JSONL log, with the EAR verdict tier
+recorded on attestations. [`cmd/fs-dash-export`](../cmd/fs-dash-export) turns that
+log — joined with the pin registry for credential expiry — into the five datasets
+the attestation dashboard reads:
+
+```bash
+fs-tpm-collector ... --events-file ./events.jsonl
+fs-dash-export --events ./events.jsonl --pins ./pins.json --out ./dash/
+# then upload the five JSON files in ./dash/ to the dashboard
+```
+
+The log is also kept in memory (a bounded ring) for a future operator endpoint.
+
 ## Build
 
 ```bash
