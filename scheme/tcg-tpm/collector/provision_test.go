@@ -1,0 +1,162 @@
+// Copyright 2026 Contributors to the Veraison project.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/veraison/services/scheme/tcg-tpm/admission"
+	"github.com/veraison/services/scheme/tcg-tpm/credactivation"
+	"github.com/veraison/services/scheme/tcg-tpm/wire"
+)
+
+func TestBuildAKAnchorCoRIM(t *testing.T) {
+	ak, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	cbor, err := buildAKAnchorCoRIM("og-cm8100-0001", "opengear-cm8100/25.11.2", ak.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cbor) == 0 {
+		t.Fatal("empty CoRIM")
+	}
+	// The node-id and class go in as raw byte strings; the AK as a PEM key.
+	for _, want := range [][]byte{[]byte("og-cm8100-0001"), []byte("opengear-cm8100/25.11.2"), []byte("PUBLIC KEY")} {
+		if !bytes.Contains(cbor, want) {
+			t.Fatalf("CoRIM is missing %q", want)
+		}
+	}
+	// node-id and class are both required.
+	if _, err := buildAKAnchorCoRIM("", "class", ak.Public()); err == nil {
+		t.Fatal("expected an error with no node-id")
+	}
+	if _, err := buildAKAnchorCoRIM("node", "", ak.Public()); err == nil {
+		t.Fatal("expected an error with no class")
+	}
+}
+
+func TestProvClientSubmit(t *testing.T) {
+	// Success: 200, no body.
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Content-Type") != provMediaType {
+			t.Errorf("content-type = %q", r.Header.Get("Content-Type"))
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer okSrv.Close()
+	if err := newProvClient(okSrv.Client(), okSrv.URL).submit([]byte("corim")); err != nil {
+		t.Fatalf("submit should succeed: %v", err)
+	}
+
+	// 500 is a failure.
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }))
+	defer badSrv.Close()
+	if err := newProvClient(badSrv.Client(), badSrv.URL).submit([]byte("corim")); err == nil {
+		t.Fatal("submit should fail on 500")
+	}
+
+	// 200 with a failed status is a failure.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"status":"failed","failure-reason":"bad corim"}`)
+	}))
+	defer failSrv.Close()
+	if err := newProvClient(failSrv.Client(), failSrv.URL).submit([]byte("corim")); err == nil {
+		t.Fatal("submit should fail on status=failed")
+	}
+}
+
+// primeActivate seeds a pending enrollment bound to the given bootstrap cert, with a
+// real credential-activation challenge the test can answer.
+func primeActivate(t *testing.T, e *testEnv, enrollID, nodeID string, bootstrap tls.Certificate) []byte {
+	t.Helper()
+	ek, _ := rsa.GenerateKey(rand.Reader, 2048)
+	ak, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	name := make([]byte, 2+32)
+	binary.BigEndian.PutUint16(name[:2], 0x000b)
+	_, _ = rand.Read(name[2:])
+	ch, err := credactivation.Make(&ek.PublicKey, name, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, _ := x509.ParseCertificate(bootstrap.Certificate[0])
+	e.c.pending.Store(enrollID, &pendingEnroll{
+		nodeID: nodeID, platform: "opengear-cm8100/25.11.2",
+		ekPub: &ek.PublicKey, akPub: ak.Public(), challenge: ch,
+		bindFP: admission.CertSHA256(leaf), expires: time.Now().Add(time.Minute),
+	})
+	return ch.Secret
+}
+
+func activate(t *testing.T, e *testEnv, boot tls.Certificate, enrollID string, secret []byte) *http.Response {
+	t.Helper()
+	body, _ := json.Marshal(wire.EnrollActivateRequest{
+		EnrollID: enrollID, RecoveredSecretB64: base64.StdEncoding.EncodeToString(secret), CSRPEM: mkCSR(t),
+	})
+	resp, err := e.client(boot).Post(e.srv.URL+wire.PathEnrollActivate, "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func TestEnrollActivate_ProvisionsThenIssues(t *testing.T) {
+	e := setup(t)
+	var gotCoRIM bool
+	provSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCoRIM = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer provSrv.Close()
+	e.c.provision = newProvClient(provSrv.Client(), provSrv.URL)
+
+	boot := mkClientCert(t, e.bootstrapCA, e.bootstrapKey, "og-prov")
+	secret := primeActivate(t, e, "e1", "og-prov", boot)
+
+	resp := activate(t, e, boot, "e1", secret)
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("activate status %s: %s", resp.Status, b)
+	}
+	resp.Body.Close()
+	if !gotCoRIM {
+		t.Fatal("the AK anchor was not provisioned")
+	}
+	if _, ok := e.c.reg.ByNodeID("og-prov"); !ok {
+		t.Fatal("device was not pinned after successful enrolment")
+	}
+}
+
+func TestEnrollActivate_ProvisionFailClosed(t *testing.T) {
+	e := setup(t)
+	provSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }))
+	defer provSrv.Close()
+	e.c.provision = newProvClient(provSrv.Client(), provSrv.URL)
+
+	boot := mkClientCert(t, e.bootstrapCA, e.bootstrapKey, "og-fail")
+	secret := primeActivate(t, e, "e2", "og-fail", boot)
+
+	resp := activate(t, e, boot, "e2", secret)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status %s, want 502", resp.Status)
+	}
+	resp.Body.Close()
+	// Fail closed: no cert issued, so no pin.
+	if _, ok := e.c.reg.ByNodeID("og-fail"); ok {
+		t.Fatal("device was pinned despite provisioning failure")
+	}
+}

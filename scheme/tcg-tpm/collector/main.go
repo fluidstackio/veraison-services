@@ -85,6 +85,16 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	var prov *provClient
+	if f.provisionURL != "" {
+		provHTTP, err := mtlsHTTPClient(f.veraisonClientCert, f.veraisonClientKey, f.veraisonCA, f.veraisonPin)
+		if err != nil {
+			return fmt.Errorf("provisioning client: %w", err)
+		}
+		prov = newProvClient(provHTTP, f.provisionURL)
+	} else {
+		log.Printf("WARNING: --provision-url not set; enrolment does not provision AK anchors (provision manually with provisioning/provision.sh)")
+	}
 	rec, err := events.NewRecorder(f.eventsFile, 1000)
 	if err != nil {
 		return err
@@ -104,6 +114,7 @@ func run() error {
 		reg:           reg,
 		regPath:       f.pinFile,
 		veraison:      vc,
+		provision:     prov,
 		events:        rec,
 	}
 	c.verifier = admission.NewVerifier(reg, func(d admission.Detection) {

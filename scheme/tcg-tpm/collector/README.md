@@ -47,6 +47,7 @@ fs-tpm-collector \
   --veraison-client-cert ./pki/collector-to-veraison.crt \
   --veraison-client-key  ./pki/collector-to-veraison.key \
   --veraison-pin       <hex sha256 of Veraison server SPKI> \  # or --veraison-ca <pem>
+  --provision-url      https://WDL101:9443 \   # provision AK anchors at enrolment
   --cert-validity      72h
 ```
 
@@ -54,6 +55,18 @@ Without `--ek-allowlist`, EK endorsement checking is **disabled** (lab only) and
 collector logs a warning: a genuine ST TPM enrolls without the supply-chain check.
 `--veraison-pin` (SPKI SHA-256) is the "no other trust" path to Veraison;
 `--veraison-ca` verifies by CA bundle instead.
+
+## Provisioning at enrolment
+
+With `--provision-url`, `enroll/activate` builds the device's **AK trust-anchor
+CoRIM** (keyed by node-id and the reported platform class, carrying the AK public
+key) and submits it to Veraison's provisioning service over the collector's mTLS
+identity, **before** issuing the credential — so the device can be appraised on its
+first attestation. It is fail-closed: a provisioning failure means no certificate
+and no pin, and a device that reports no platform is rejected because the anchor
+cannot be keyed. Golden PCR reference values stay a separate per-firmware step
+([`../provisioning`](../provisioning)). Omit `--provision-url` to disable it (lab:
+provision anchors manually); the collector logs a warning.
 
 ## Dashboard feed
 

@@ -29,28 +29,30 @@ type veraisonClient struct {
 	base string
 }
 
-// newVeraisonClient builds the Veraison-facing mTLS client. The server is trusted
-// by CA bundle or by a pinned SPKI fingerprint (the "no trust store" path).
-func newVeraisonClient(certPath, keyPath, caPath, serverPin, base string) (*veraisonClient, error) {
+// mtlsHTTPClient builds an mTLS client presenting cert/key and trusting the server
+// by CA bundle or by a pinned SPKI fingerprint (the "no trust store" path). It backs
+// both the Veraison verification client and the provisioning client, which share the
+// collector's identity.
+func mtlsHTTPClient(certPath, keyPath, caPath, serverPin string) (*http.Client, error) {
 	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil {
-		return nil, fmt.Errorf("loading Veraison client credential: %w", err)
+		return nil, fmt.Errorf("loading client credential: %w", err)
 	}
 	tc := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
 
 	if serverPin != "" {
 		pin := strings.ToLower(strings.TrimSpace(serverPin))
 		if _, err := hex.DecodeString(pin); err != nil || len(pin) != 64 {
-			return nil, fmt.Errorf("--veraison-pin must be 64 hex chars")
+			return nil, fmt.Errorf("server pin must be 64 hex chars")
 		}
 		tc.InsecureSkipVerify = true // replaced by the SPKI pin below
 		tc.VerifyConnection = func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {
-				return fmt.Errorf("Veraison presented no certificate")
+				return fmt.Errorf("server presented no certificate")
 			}
 			sum := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
 			if got := hex.EncodeToString(sum[:]); got != pin {
-				return fmt.Errorf("Veraison SPKI %s does not match pin %s", got, pin)
+				return fmt.Errorf("server SPKI %s does not match pin %s", got, pin)
 			}
 			return nil
 		}
@@ -58,19 +60,25 @@ func newVeraisonClient(certPath, keyPath, caPath, serverPin, base string) (*vera
 	if caPath != "" {
 		pemBytes, err := os.ReadFile(caPath)
 		if err != nil {
-			return nil, fmt.Errorf("reading --veraison-ca: %w", err)
+			return nil, fmt.Errorf("reading server CA: %w", err)
 		}
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pemBytes) {
-			return nil, fmt.Errorf("--veraison-ca contained no certificates")
+			return nil, fmt.Errorf("server CA contained no certificates")
 		}
 		tc.RootCAs = pool
 	}
 
-	return &veraisonClient{
-		http: &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: tc}},
-		base: strings.TrimRight(base, "/"),
-	}, nil
+	return &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: tc}}, nil
+}
+
+// newVeraisonClient builds the Veraison verification mTLS client.
+func newVeraisonClient(certPath, keyPath, caPath, serverPin, base string) (*veraisonClient, error) {
+	httpc, err := mtlsHTTPClient(certPath, keyPath, caPath, serverPin)
+	if err != nil {
+		return nil, err
+	}
+	return &veraisonClient{http: httpc, base: strings.TrimRight(base, "/")}, nil
 }
 
 // openSession opens a challenge-response session and returns its URL and the nonce

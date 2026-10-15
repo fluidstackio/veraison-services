@@ -1,0 +1,117 @@
+// Copyright 2026 Contributors to the Veraison project.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"crypto"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/veraison/corim/comid"
+	"github.com/veraison/corim/corim"
+)
+
+// Provisioning constants. The profile mirrors the scheme's ProfileString
+// (scheme/tcg-tpm/corim.go); it is duplicated here so the collector need not pull
+// the verifier stack in just to name it.
+const (
+	provProfile    = "tag:fluidstack.io,2026:veraison/tcg-tpm"
+	provMediaType  = "application/corim-unsigned+cbor"
+	provSubmitPath = "/endorsement-provisioning/v1/submit"
+)
+
+// buildAKAnchorCoRIM builds an unsigned CoRIM carrying one AK trust-anchor CoMID,
+// keyed by the device instance (node-id) and the platform class and carrying the
+// device's AK public key. This is the enrollment half of provisioning; golden PCR
+// reference values are provisioned separately, per firmware release.
+func buildAKAnchorCoRIM(nodeID, class string, akPub crypto.PublicKey) ([]byte, error) {
+	if nodeID == "" || class == "" {
+		return nil, fmt.Errorf("node-id and class are required to provision an AK anchor")
+	}
+	der, err := x509.MarshalPKIXPublicKey(akPub)
+	if err != nil {
+		return nil, fmt.Errorf("marshalling AK public key: %w", err)
+	}
+	akPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+
+	akKey, err := comid.NewCryptoKey(string(akPEM), comid.PKIXBase64KeyType)
+	if err != nil {
+		return nil, fmt.Errorf("building AK crypto key: %w", err)
+	}
+	instance, err := comid.NewInstance([]byte(nodeID), comid.BytesType)
+	if err != nil {
+		return nil, fmt.Errorf("building instance from node-id: %w", err)
+	}
+
+	regID := "https://fluidstack.io"
+	c := comid.NewComid().
+		SetTagIdentity(uuid.NewString(), 0).
+		AddEntity("Fluidstack", &regID, comid.RoleTagCreator, comid.RoleCreator, comid.RoleMaintainer)
+	c.AddAttestVerifKey(&comid.KeyTriple{
+		Environment: comid.Environment{
+			Class:    comid.NewClassBytes([]byte(class)),
+			Instance: instance,
+		},
+		VerifKeys: comid.CryptoKeys{akKey},
+	})
+	if err := c.Valid(); err != nil {
+		return nil, fmt.Errorf("AK CoMID is invalid: %w", err)
+	}
+
+	uc := corim.NewUnsignedCorim().
+		SetID(uuid.NewString()).
+		SetProfile(provProfile).
+		AddComid(c)
+	if uc == nil {
+		return nil, fmt.Errorf("assembling CoRIM failed")
+	}
+	return uc.ToCBOR()
+}
+
+// provClient submits endorsement CoRIMs to Veraison's provisioning service over the
+// collector's mTLS identity.
+type provClient struct {
+	http *http.Client
+	url  string
+}
+
+func newProvClient(httpc *http.Client, base string) *provClient {
+	return &provClient{http: httpc, url: strings.TrimRight(base, "/")}
+}
+
+// submit POSTs an unsigned CoRIM and reports whether provisioning succeeded. It
+// treats a non-2xx response, or a 2xx result whose status is not success, as a
+// failure, so enrollment can fail closed when the anchor did not land.
+func (p *provClient) submit(corimCBOR []byte) error {
+	req, err := http.NewRequest(http.MethodPost, p.url+provSubmitPath, bytes.NewReader(corimCBOR))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", provMediaType)
+	resp, err := p.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("submitting CoRIM: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode/100 != 2 {
+		return fmt.Errorf("provisioning rejected: %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+	var r struct {
+		Status        string `json:"status"`
+		FailureReason string `json:"failure-reason"`
+	}
+	if json.Unmarshal(body, &r) == nil && r.Status != "" &&
+		!strings.EqualFold(r.Status, "success") && !strings.EqualFold(r.Status, "complete") {
+		return fmt.Errorf("provisioning status %q: %s", r.Status, r.FailureReason)
+	}
+	return nil
+}

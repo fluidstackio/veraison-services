@@ -44,12 +44,13 @@ type collector struct {
 	enrollTTL    time.Duration
 	attestTTL    time.Duration
 
-	reg      *admission.Registry
-	regPath  string
-	regMu    sync.Mutex
-	verifier *admission.Verifier
-	veraison *veraisonClient
-	events   *events.Recorder
+	reg       *admission.Registry
+	regPath   string
+	regMu     sync.Mutex
+	verifier  *admission.Verifier
+	veraison  *veraisonClient
+	provision *provClient // nil = provisioning at enrollment disabled
+	events    *events.Recorder
 
 	pending sync.Map // enroll_id -> *pendingEnroll
 	attests sync.Map // attest_id -> *pendingAttest
@@ -259,6 +260,27 @@ func (c *collector) handleEnrollActivate(w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("csr_pem: %v", err))
 		return
+	}
+
+	// Provision the AK trust anchor to Veraison before issuing the credential, so
+	// the device can be appraised on its first attestation. Fail closed: no anchor,
+	// no cert.
+	if c.provision != nil {
+		if pe.platform == "" {
+			writeErr(w, http.StatusBadRequest, nil,
+				"provisioning is enabled but the device reported no platform/class; the AK trust anchor cannot be keyed")
+			return
+		}
+		corimCBOR, err := buildAKAnchorCoRIM(pe.nodeID, pe.platform, pe.akPub)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, nil, fmt.Sprintf("building AK anchor: %v", err))
+			return
+		}
+		if err := c.provision.submit(corimCBOR); err != nil {
+			writeErr(w, http.StatusBadGateway, nil, fmt.Sprintf("provisioning AK anchor to Veraison: %v", err))
+			return
+		}
+		log.Printf("provisioned AK anchor for %s (class %s)", pe.nodeID, pe.platform)
 	}
 
 	ic, err := admission.SignClientCSR(admission.CSRIssueParams{

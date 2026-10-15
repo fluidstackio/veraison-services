@@ -29,6 +29,7 @@ type flags struct {
 	veraisonClientKey  string
 	veraisonCA         string
 	veraisonPin        string
+	provisionURL       string
 
 	certValidity time.Duration
 	enrollTTL    time.Duration
@@ -52,6 +53,7 @@ func parseFlags() *flags {
 	flag.StringVar(&f.veraisonClientKey, "veraison-client-key", "", "collector's client key to Veraison, PEM (required)")
 	flag.StringVar(&f.veraisonCA, "veraison-ca", "", "PEM bundle to verify Veraison")
 	flag.StringVar(&f.veraisonPin, "veraison-pin", "", "hex sha-256 of Veraison's server SPKI to pin")
+	flag.StringVar(&f.provisionURL, "provision-url", "", "Veraison provisioning base URL (e.g. https://HOST:9443); enrolment provisions the AK anchor there. Omit to disable (lab: provision manually)")
 	flag.DurationVar(&f.certValidity, "cert-validity", 72*time.Hour, "per-device cert lifetime (keep short; it is renewable)")
 	flag.DurationVar(&f.enrollTTL, "enroll-ttl", 2*time.Minute, "single-use enroll_id lifetime")
 	flag.DurationVar(&f.attestTTL, "attest-ttl", 2*time.Minute, "single-use attest_id lifetime")
