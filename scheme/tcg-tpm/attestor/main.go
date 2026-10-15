@@ -36,27 +36,52 @@ import (
 var Version = "fs-tpm-attestor/0.1.0"
 
 func main() {
-	if err := run(); err != nil {
+	if err := dispatch(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "fs-tpm-attestor: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+// dispatch routes to a subcommand. The connect-back daemon uses enroll/attest/
+// renew against the collector; quote is the standalone evidence producer, kept for
+// lab use and because the other commands build on the same TPM quote.
+func dispatch(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: fs-tpm-attestor <quote|enroll|attest|renew> [flags]")
+	}
+	switch args[0] {
+	case "quote":
+		return runQuote(args[1:])
+	case "enroll":
+		return runEnroll(args[1:])
+	case "attest":
+		return runAttest(args[1:])
+	case "renew":
+		return runRenew(args[1:])
+	default:
+		return fmt.Errorf("unknown command %q (want quote|enroll|attest|renew)", args[0])
+	}
+}
+
+// runQuote produces one evidence bundle over a nonce. It is the standalone Attester
+// path; the connect-back attest command drives the same quote over the collector's
+// nonce.
+func runQuote(args []string) error {
+	fs := flag.NewFlagSet("quote", flag.ExitOnError)
 	var (
-		nodeID     = flag.String("node-id", "", "stable device identity the AK trust anchor was provisioned against (required)")
-		nonceB64   = flag.String("nonce", "", "verifier session nonce, base64 (required)")
-		pcrs       = flag.String("pcrs", "sha256:0,1,4,15", "PCR selection to quote, as bank:csv")
-		akCtx      = flag.String("ak-ctx", "0x81010002", "AK context: a persistent handle or a context file")
-		tpm        = flag.String("tpm", "device:/dev/tpmrm0", "TPM device for tpm2-tools -T")
-		akNamePath = flag.String("ak-name", "", "optional path to ak.name, carried through for reference")
-		out        = flag.String("out", "evidence.cbor", `output path for the CBOR bundle, or "-" for stdout`)
-		workDir    = flag.String("work", "", "working directory for intermediate files (default: a temp dir)")
-		quoteCmd   = flag.String("quote-cmd", "tpm2_quote", "tpm2_quote binary")
-		pcrreadCmd = flag.String("pcrread-cmd", "tpm2_pcrread", "tpm2_pcrread binary")
-		agentVer   = flag.String("agent-version", Version, "attestor version recorded in the bundle")
+		nodeID     = fs.String("node-id", "", "stable device identity the AK trust anchor was provisioned against (required)")
+		nonceB64   = fs.String("nonce", "", "verifier session nonce, base64 (required)")
+		pcrs       = fs.String("pcrs", "sha256:0,1,4,15", "PCR selection to quote, as bank:csv")
+		akCtx      = fs.String("ak-ctx", "0x81010002", "AK context: a persistent handle or a context file")
+		tpm        = fs.String("tpm", "device:/dev/tpmrm0", "TPM device for tpm2-tools -T")
+		akNamePath = fs.String("ak-name", "", "optional path to ak.name, carried through for reference")
+		out        = fs.String("out", "evidence.cbor", `output path for the CBOR bundle, or "-" for stdout`)
+		workDir    = fs.String("work", "", "working directory for intermediate files (default: a temp dir)")
+		quoteCmd   = fs.String("quote-cmd", "tpm2_quote", "tpm2_quote binary")
+		pcrreadCmd = fs.String("pcrread-cmd", "tpm2_pcrread", "tpm2_pcrread binary")
+		agentVer   = fs.String("agent-version", Version, "attestor version recorded in the bundle")
 	)
-	flag.Parse()
+	_ = fs.Parse(args)
 
 	if *nodeID == "" || *nonceB64 == "" {
 		return fmt.Errorf("--node-id and --nonce are required")
