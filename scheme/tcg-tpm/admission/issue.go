@@ -50,44 +50,129 @@ type IssuedClient struct {
 // and must never be held centrally -- the public side keeps only the cert and EK
 // fingerprints. The certificate is client-auth only and carries the node-id and
 // EK SANs the channel verifier checks.
+//
+// This is the lab / dev path. In the connect-back protocol the device generates
+// its own key and sends a CSR; use SignClientCSR there, so the private key never
+// leaves the device.
 func IssueClientCert(p IssueParams) (*IssuedClient, error) {
-	if p.NodeID == "" {
-		return nil, fmt.Errorf("node id is required")
-	}
 	if p.EKPub == nil {
 		return nil, fmt.Errorf("EK public key is required")
 	}
-	if p.CACert == nil || p.CAKey == nil {
-		return nil, fmt.Errorf("enrollment CA cert and key are required")
-	}
-	validity := p.Validity
-	if validity == 0 {
-		validity = 90 * 24 * time.Hour
-	}
-
-	ekSHA, err := EKSHA256(p.EKPub)
-	if err != nil {
-		return nil, err
-	}
-	sans, err := ClientSANs(p.NodeID, ekSHA)
-	if err != nil {
-		return nil, err
-	}
-
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generating client key: %w", err)
 	}
 
+	der, cert, entry, err := signClient(p.NodeID, key.Public(), p.EKPub, p.AKPub, p.CACert, p.CAKey, p.Validity)
+	if err != nil {
+		return nil, err
+	}
+
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("marshalling client key: %w", err)
+	}
+
+	return &IssuedClient{
+		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		KeyPEM:  pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
+		Cert:    cert,
+		Entry:   entry,
+	}, nil
+}
+
+// CSRIssueParams describes signing a device-generated CSR into a per-device client
+// certificate. It is the connect-back enrollment path: the device holds the key,
+// so we receive only a CSR and never see the private key.
+type CSRIssueParams struct {
+	// NodeID is the device identity. It is authoritative and set by us; the CSR's
+	// own subject and SANs are never trusted -- only its public key is taken.
+	NodeID string
+	// CSR is the device-generated certificate request. Its signature is verified
+	// and its public key becomes the certificate's subject public key.
+	CSR *x509.CertificateRequest
+	// EKPub is the device's TPM endorsement public key, as proven at enrollment.
+	EKPub crypto.PublicKey
+	// AKPub optionally records the AK fingerprint in the pin.
+	AKPub crypto.PublicKey
+	// CACert / CAKey sign the client certificate (the enrollment CA).
+	CACert *x509.Certificate
+	CAKey  crypto.Signer
+	// Validity is the certificate lifetime; defaults to 90 days if zero. Keep it
+	// short -- re-attestation re-earns trust and the credential is disposable.
+	Validity time.Duration
+}
+
+// IssuedCert is a signed certificate plus its pin, with no private key: the device
+// generated and kept the key, so there is nothing central to return or protect.
+type IssuedCert struct {
+	CertPEM []byte
+	Cert    *x509.Certificate
+	Entry   Entry
+}
+
+// SignClientCSR verifies a device-generated CSR and signs a per-device client
+// certificate from it, bound to the device's EK and signed by the enrollment CA.
+//
+// The CSR's public key is used; its subject and any SANs it carries are ignored --
+// we set the node-id and EK SANs ourselves, so a device cannot assert an identity
+// it was not enrolled as. The private key never leaves the device.
+func SignClientCSR(p CSRIssueParams) (*IssuedCert, error) {
+	if p.CSR == nil {
+		return nil, fmt.Errorf("CSR is required")
+	}
+	if err := p.CSR.CheckSignature(); err != nil {
+		return nil, fmt.Errorf("CSR signature is invalid: %w", err)
+	}
+	if p.EKPub == nil {
+		return nil, fmt.Errorf("EK public key is required")
+	}
+
+	der, cert, entry, err := signClient(p.NodeID, p.CSR.PublicKey, p.EKPub, p.AKPub, p.CACert, p.CAKey, p.Validity)
+	if err != nil {
+		return nil, err
+	}
+	return &IssuedCert{
+		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		Cert:    cert,
+		Entry:   entry,
+	}, nil
+}
+
+// signClient is the shared issuance core: it builds the EK-bound client-auth
+// template for subjectPub, signs it with the enrollment CA, and derives the pin.
+func signClient(nodeID string, subjectPub, ekPub, akPub crypto.PublicKey, caCert *x509.Certificate, caKey crypto.Signer, validity time.Duration) ([]byte, *x509.Certificate, Entry, error) {
+	if nodeID == "" {
+		return nil, nil, Entry{}, fmt.Errorf("node id is required")
+	}
+	if subjectPub == nil {
+		return nil, nil, Entry{}, fmt.Errorf("subject public key is required")
+	}
+	if caCert == nil || caKey == nil {
+		return nil, nil, Entry{}, fmt.Errorf("enrollment CA cert and key are required")
+	}
+	if validity == 0 {
+		validity = 90 * 24 * time.Hour
+	}
+
+	ekSHA, err := EKSHA256(ekPub)
+	if err != nil {
+		return nil, nil, Entry{}, err
+	}
+	sans, err := ClientSANs(nodeID, ekSHA)
+	if err != nil {
+		return nil, nil, Entry{}, err
+	}
+
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
-		return nil, fmt.Errorf("generating serial: %w", err)
+		return nil, nil, Entry{}, fmt.Errorf("generating serial: %w", err)
 	}
 
 	now := time.Now()
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: p.NodeID},
+		Subject:               pkix.Name{CommonName: nodeID},
 		NotBefore:             now.Add(-time.Minute),
 		NotAfter:              now.Add(validity),
 		KeyUsage:              x509.KeyUsageDigitalSignature,
@@ -97,37 +182,26 @@ func IssueClientCert(p IssueParams) (*IssuedClient, error) {
 		URIs:                  sans,
 	}
 
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, p.CACert, key.Public(), p.CAKey)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, subjectPub, caKey)
 	if err != nil {
-		return nil, fmt.Errorf("signing client certificate: %w", err)
+		return nil, nil, Entry{}, fmt.Errorf("signing client certificate: %w", err)
 	}
 	cert, err := x509.ParseCertificate(der)
 	if err != nil {
-		return nil, fmt.Errorf("parsing minted certificate: %w", err)
-	}
-
-	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		return nil, fmt.Errorf("marshalling client key: %w", err)
+		return nil, nil, Entry{}, fmt.Errorf("parsing minted certificate: %w", err)
 	}
 
 	entry := Entry{
-		NodeID:           p.NodeID,
+		NodeID:           nodeID,
 		ClientCertSHA256: CertSHA256(cert),
 		EKSHA256:         ekSHA,
 		NotAfter:         cert.NotAfter.UTC().Format(time.RFC3339),
 		EnrolledAt:       now.UTC().Format(time.RFC3339),
 	}
-	if p.AKPub != nil {
-		if akSHA, err := EKSHA256(p.AKPub); err == nil {
+	if akPub != nil {
+		if akSHA, err := EKSHA256(akPub); err == nil {
 			entry.AKSHA256 = akSHA
 		}
 	}
-
-	return &IssuedClient{
-		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
-		KeyPEM:  pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
-		Cert:    cert,
-		Entry:   entry,
-	}, nil
+	return der, cert, entry, nil
 }

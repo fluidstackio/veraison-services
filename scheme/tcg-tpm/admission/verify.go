@@ -133,6 +133,33 @@ func (v *Verifier) ServerTLSConfig(serverCert tls.Certificate, clientCA *x509.Ce
 	}
 }
 
+// ServerTLSConfigMultiCA builds an mTLS server config that requires a client cert
+// chaining to any CA in clientCAs but runs no pin/EK checks -- authorization is
+// deferred to per-route middleware. The enrollment endpoints need this: a device
+// presents a bootstrap or IDevID credential that is not yet in the pin registry,
+// so the pinning Verifier cannot gate the handshake. Attestation endpoints use
+// ServerTLSConfig, which pins.
+func ServerTLSConfigMultiCA(serverCert tls.Certificate, clientCAs *x509.CertPool) *tls.Config {
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{serverCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    clientCAs,
+	}
+}
+
+// ChainsTo reports whether leaf verifies as a client certificate to roots. It lets
+// per-route middleware tell which CA issued a presented credential when the
+// listener trusts more than one (enrollment vs bootstrap), so an enrollment-only
+// route can refuse a bootstrap credential and vice versa.
+func ChainsTo(leaf *x509.Certificate, roots *x509.CertPool) bool {
+	_, err := leaf.Verify(x509.VerifyOptions{
+		Roots:     roots,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	})
+	return err == nil
+}
+
 // CheckEvidenceChannel confirms the evidence bundle was submitted over the
 // channel authenticated for the same device. The TLS handshake proves the client
 // holds a pinned credential; this proves the credential matches the evidence,
