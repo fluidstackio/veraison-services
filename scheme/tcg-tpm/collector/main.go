@@ -1,40 +1,34 @@
 // Copyright 2026 Contributors to the Veraison project.
 // SPDX-License-Identifier: Apache-2.0
 
-// Command fs-tpm-collector conveys a device's TPM evidence to Veraison over
-// mutual TLS.
+// Command fs-tpm-collector is the connect-back gateway for TCG-TPM attestation: an
+// mTLS server that enrolls Opengear CM8100 devices and relays their evidence to
+// Veraison.
 //
-// It is the Verifier-facing conveyer, deliberately separate from the attestor
-// that produces the evidence (../attestor). The collector holds the network
-// identity -- the per-device, EK-bound client certificate the public side pins --
-// and the knowledge of where Veraison is; the attestor holds only the TPM. The
-// collector opens a challenge-response session, asks the attestor to quote over
-// that session's nonce, and submits the result.
+// It inverts the earlier ssh-driven collector. Devices dial in and present a client
+// certificate; the collector authorizes per route by which CA signed it (bootstrap
+// on /v1/enroll, enrollment on /v1/attest), runs credential activation at
+// enrollment to prove the AK lives on the device's EK, mints a short-lived
+// per-device credential, and -- for routine attestation -- opens a Veraison session
+// and conveys the device's quote. It holds the enrollment authority and the pin
+// registry; the device holds only its TPM and its key.
 //
-// The attestor is reached through --attestor-cmd: an opaque command the collector
-// runs with the session nonce in $FS_NONCE, which must emit the CBOR evidence
-// bundle on stdout (e.g. `ssh dev fs-tpm-attestor --nonce "$FS_NONCE" --out -`).
-// That keeps "how the attestor is reached" out of the collector, and keeps the
-// attestor with no network role at all.
+// See docs/connect-back-protocol.md and docs/device-identity-and-enrollment.md.
 package main
 
 import (
-	"bytes"
-	"crypto/sha256"
+	"bufio"
+	"crypto"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/hex"
-	"encoding/json"
+	"encoding/pem"
 	"fmt"
-	"io"
+	"log"
 	"net/http"
-	"net/url"
 	"os"
-	"os/exec"
 	"strings"
-	"time"
 
-	"github.com/veraison/services/scheme/tcg-tpm/bundle"
+	"github.com/veraison/services/scheme/tcg-tpm/admission"
 )
 
 func main() {
@@ -45,174 +39,160 @@ func main() {
 }
 
 func run() error {
-	fs := parseFlags()
-	if err := fs.validate(); err != nil {
+	f := parseFlags()
+	if err := f.validate(); err != nil {
 		return err
 	}
 
-	client, err := mtlsClient(fs.clientCert, fs.clientKey, fs.serverCA, fs.serverPin)
+	serverCert, err := tls.LoadX509KeyPair(f.serverCert, f.serverKey)
+	if err != nil {
+		return fmt.Errorf("loading server credential: %w", err)
+	}
+	enrollCA, err := loadCert(f.enrollmentCACert)
+	if err != nil {
+		return fmt.Errorf("enrollment CA cert: %w", err)
+	}
+	enrollKey, err := loadSigner(f.enrollmentCAKey)
+	if err != nil {
+		return fmt.Errorf("enrollment CA key: %w", err)
+	}
+	bootstrapPool, err := loadPool(f.bootstrapCACert)
+	if err != nil {
+		return fmt.Errorf("bootstrap CA: %w", err)
+	}
+	stPool, err := loadPool(f.stCACert)
+	if err != nil {
+		return fmt.Errorf("ST TPM CA: %w", err)
+	}
+
+	enrollPool := x509.NewCertPool()
+	enrollPool.AddCert(enrollCA)
+
+	allow, err := loadAllowlist(f.ekAllowlist)
+	if err != nil {
+		return fmt.Errorf("ek allowlist: %w", err)
+	}
+	if allow == nil {
+		log.Printf("WARNING: --ek-allowlist not set; EK endorsement checking is DISABLED (lab only)")
+	}
+
+	reg, err := admission.LoadRegistry(f.pinFile)
+	if err != nil {
+		return err
+	}
+	vc, err := newVeraisonClient(f.veraisonClientCert, f.veraisonClientKey, f.veraisonCA, f.veraisonPin, f.veraisonURL)
 	if err != nil {
 		return err
 	}
 
-	// 1. Open a session; the verifier mints the nonce.
-	sessionURL, nonce, err := openSession(client, fs.veraisonURL)
-	if err != nil {
-		return err
+	c := &collector{
+		enrollmentCA:  enrollCA,
+		enrollmentKey: enrollKey,
+		bootstrapPool: bootstrapPool,
+		enrollPool:    enrollPool,
+		stCAPool:      stPool,
+		ekAllowlist:   allow,
+		certValidity:  f.certValidity,
+		enrollTTL:     f.enrollTTL,
+		attestTTL:     f.attestTTL,
+		reg:           reg,
+		regPath:       f.pinFile,
+		veraison:      vc,
 	}
-	fmt.Fprintf(os.Stderr, "opened session %s\n", sessionURL)
+	c.verifier = admission.NewVerifier(reg, func(d admission.Detection) {
+		log.Printf("DETECTION %s", d.Error())
+	})
 
-	// 2. Ask the attestor to quote over that nonce and return the bundle.
-	wire, err := runAttestor(fs.attestorCmd, nonce)
-	if err != nil {
+	// Accept client certs chaining to either the bootstrap or the enrollment CA;
+	// per-route middleware decides which tier is allowed where.
+	clientCAs := x509.NewCertPool()
+	clientCAs.AddCert(enrollCA)
+	if err := addPoolCerts(clientCAs, f.bootstrapCACert); err != nil {
 		return err
-	}
-	b, err := bundle.DecodeBundle(wire)
-	if err != nil {
-		return fmt.Errorf("attestor returned an unusable bundle: %w", err)
-	}
-	fmt.Fprintf(os.Stderr, "collected %d-byte bundle for node %s\n", len(wire), b.NodeID)
-	if fs.out != "" {
-		if err := os.WriteFile(fs.out, wire, 0o600); err != nil {
-			return fmt.Errorf("writing --out: %w", err)
-		}
 	}
 
-	// 3. Submit over the mutual-TLS channel; the public side pins this channel to
-	//    the device and will reject it if the credential does not match the EK.
-	ear, err := submitEvidence(client, sessionURL, wire)
-	if err != nil {
-		return err
+	srv := &http.Server{
+		Addr:      f.listen,
+		Handler:   c.handler(),
+		TLSConfig: admission.ServerTLSConfigMultiCA(serverCert, clientCAs),
 	}
-	if fs.earOut != "" {
-		if err := os.WriteFile(fs.earOut, ear, 0o600); err != nil {
-			return fmt.Errorf("writing --ear-out: %w", err)
-		}
-		fmt.Fprintf(os.Stderr, "wrote attestation result to %s\n", fs.earOut)
-	}
-	fmt.Println(string(ear))
-	return nil
+	log.Printf("fs-tpm-collector listening on %s (pins: %s)", f.listen, f.pinFile)
+	return srv.ListenAndServeTLS("", "")
 }
 
-// runAttestor executes the attestor command with the nonce in $FS_NONCE and
-// returns whatever it writes to stdout (the CBOR bundle).
-func runAttestor(attestorCmd string, nonceB64 string) ([]byte, error) {
-	cmd := exec.Command("sh", "-c", attestorCmd)
-	cmd.Env = append(os.Environ(),
-		"FS_NONCE="+nonceB64,
-	)
-	cmd.Stderr = os.Stderr
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("attestor command failed: %w", err)
-	}
-	if buf.Len() == 0 {
-		return nil, fmt.Errorf("attestor produced no bundle on stdout")
-	}
-	return buf.Bytes(), nil
-}
-
-// mtlsClient builds an HTTP client that presents the per-device certificate and
-// trusts the server either by CA bundle or by a pinned SPKI fingerprint. Pinning
-// is the "no other trust" path: a single expected server identity, no trust store.
-func mtlsClient(certPath, keyPath, caPath, serverPin string) (*http.Client, error) {
-	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
-	if err != nil {
-		return nil, fmt.Errorf("loading client credential: %w", err)
-	}
-	tc := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
-
-	if serverPin != "" {
-		pin := strings.ToLower(strings.TrimSpace(serverPin))
-		if _, err := hex.DecodeString(pin); err != nil || len(pin) != 64 {
-			return nil, fmt.Errorf("--server-pin must be 64 hex chars")
-		}
-		tc.InsecureSkipVerify = true // replaced by the SPKI pin below
-		tc.VerifyConnection = func(cs tls.ConnectionState) error {
-			if len(cs.PeerCertificates) == 0 {
-				return fmt.Errorf("server presented no certificate")
-			}
-			sum := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
-			if got := hex.EncodeToString(sum[:]); got != pin {
-				return fmt.Errorf("server SPKI %s does not match pin %s", got, pin)
-			}
-			return nil
-		}
-	}
-	if caPath != "" {
-		pem, err := os.ReadFile(caPath)
-		if err != nil {
-			return nil, fmt.Errorf("reading --server-ca: %w", err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("--server-ca contained no certificates")
-		}
-		tc.RootCAs = pool
-	}
-
-	return &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: tc}}, nil
-}
-
-// openSession opens a challenge-response session and returns its URL and the
-// nonce as the base64 string the verifier issued (passed straight to the attestor).
-func openSession(client *http.Client, base string) (sessionURL, nonceB64 string, err error) {
-	base = strings.TrimRight(base, "/")
-	resp, err := client.Post(base+"/challenge-response/v1/newSession?nonceSize=32", "application/json", nil)
-	if err != nil {
-		return "", "", fmt.Errorf("newSession: %w", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return "", "", fmt.Errorf("newSession: %s: %s", resp.Status, strings.TrimSpace(string(body)))
-	}
-
-	loc := resp.Header.Get("Location")
-	if loc == "" {
-		return "", "", fmt.Errorf("newSession returned no Location header")
-	}
-	if sessionURL, err = resolveRef(base, loc); err != nil {
-		return "", "", err
-	}
-
-	var parsed struct {
-		Nonce string `json:"nonce"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil || parsed.Nonce == "" {
-		return "", "", fmt.Errorf("could not read nonce from session body")
-	}
-	return sessionURL, parsed.Nonce, nil
-}
-
-// submitEvidence posts the bundle to the session and returns the EAR.
-func submitEvidence(client *http.Client, sessionURL string, wire []byte) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodPost, sessionURL, bytes.NewReader(wire))
+func loadCert(path string) (*x509.Certificate, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", bundle.EvidenceMediaType)
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("submitting evidence: %w", err)
+	if block, _ := pem.Decode(data); block != nil {
+		data = block.Bytes
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("evidence rejected: %s: %s", resp.Status, strings.TrimSpace(string(body)))
-	}
-	return body, nil
+	return x509.ParseCertificate(data)
 }
 
-func resolveRef(base, ref string) (string, error) {
-	b, err := url.Parse(base)
+func loadSigner(path string) (crypto.Signer, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("parsing base URL: %w", err)
+		return nil, err
 	}
-	r, err := url.Parse(ref)
+	der := data
+	if block, _ := pem.Decode(data); block != nil {
+		der = block.Bytes
+	}
+	if k, err := x509.ParsePKCS8PrivateKey(der); err == nil {
+		s, ok := k.(crypto.Signer)
+		if !ok {
+			return nil, fmt.Errorf("key is not a signer")
+		}
+		return s, nil
+	}
+	if k, err := x509.ParseECPrivateKey(der); err == nil {
+		return k, nil
+	}
+	return nil, fmt.Errorf("unsupported private key format (want PKCS#8 or SEC1 EC)")
+}
+
+func loadPool(path string) (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	if err := addPoolCerts(pool, path); err != nil {
+		return nil, err
+	}
+	return pool, nil
+}
+
+func addPoolCerts(pool *x509.CertPool, path string) error {
+	pemBytes, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("parsing Location %q: %w", ref, err)
+		return err
 	}
-	return b.ResolveReference(r).String(), nil
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return fmt.Errorf("%s contained no certificates", path)
+	}
+	return nil
+}
+
+// loadAllowlist reads endorsed EK fingerprints, one lowercase hex sha-256 per line
+// (# comments and blanks ignored). An empty path returns nil: endorsement checking
+// off, for lab use.
+func loadAllowlist(path string) (map[string]bool, error) {
+	if path == "" {
+		return nil, nil
+	}
+	fh, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer fh.Close()
+
+	m := map[string]bool{}
+	sc := bufio.NewScanner(fh)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		m[strings.ToLower(line)] = true
+	}
+	return m, sc.Err()
 }

@@ -4,7 +4,6 @@
 package main
 
 import (
-	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,17 +15,27 @@ import (
 )
 
 func TestFlagsValidate(t *testing.T) {
-	ok := &flags{veraisonURL: "https://v:8443", clientCert: "c", clientKey: "k",
-		attestorCmd: "true", serverPin: "ab"}
+	ok := &flags{
+		serverCert: "s", serverKey: "sk",
+		enrollmentCACert: "ec", enrollmentCAKey: "ek",
+		bootstrapCACert: "bc", stCACert: "st",
+		veraisonURL: "https://v:8443", veraisonClientCert: "c", veraisonClientKey: "k",
+		veraisonPin: "ab",
+	}
 	require.NoError(t, ok.validate())
 
-	for _, bad := range []*flags{
-		{clientCert: "c", clientKey: "k", attestorCmd: "x", serverPin: "p"},   // no url
-		{veraisonURL: "u", clientKey: "k", attestorCmd: "x", serverPin: "p"},  // no cert
-		{veraisonURL: "u", clientCert: "c", clientKey: "k", serverPin: "p"},   // no attestor-cmd
-		{veraisonURL: "u", clientCert: "c", clientKey: "k", attestorCmd: "x"}, // no server trust
+	for name, mutate := range map[string]func(*flags){
+		"no server cert":    func(f *flags) { f.serverCert = "" },
+		"no enrollment CA":  func(f *flags) { f.enrollmentCAKey = "" },
+		"no bootstrap CA":   func(f *flags) { f.bootstrapCACert = "" },
+		"no ST CA":          func(f *flags) { f.stCACert = "" },
+		"no veraison url":   func(f *flags) { f.veraisonURL = "" },
+		"no veraison cred":  func(f *flags) { f.veraisonClientCert = "" },
+		"no veraison trust": func(f *flags) { f.veraisonPin = "" },
 	} {
-		assert.Error(t, bad.validate())
+		bad := *ok
+		mutate(&bad)
+		assert.Errorf(t, bad.validate(), "expected error: %s", name)
 	}
 }
 
@@ -43,22 +52,10 @@ func TestResolveRef(t *testing.T) {
 	}
 }
 
-// TestRunAttestor proves the nonce reaches the attestor via $FS_NONCE and its
-// stdout is captured as the bundle.
-func TestRunAttestor(t *testing.T) {
-	out, err := runAttestor(`printf 'bundle-for-%s' "$FS_NONCE"`, "NONCE123")
-	require.NoError(t, err)
-	assert.Equal(t, "bundle-for-NONCE123", string(out))
-
-	_, err = runAttestor(`true`, "x") // no stdout
-	assert.Error(t, err)
-}
-
-// TestOpenSessionAndSubmit drives the collector's HTTP logic against a stand-in
-// Veraison: Location + nonce parsing on newSession, media type on submit, EAR
-// passthrough. TLS is covered by the admission suite; this is the plain-HTTP core.
-func TestOpenSessionAndSubmit(t *testing.T) {
-	nonce := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+// TestVeraisonClient drives the collector's Veraison-facing logic against a stand-in
+// verifier: Location + nonce parsing on newSession, media type on submit, EAR
+// passthrough. mTLS to Veraison is exercised elsewhere; this is the plain-HTTP core.
+func TestVeraisonClient(t *testing.T) {
 	var gotCT string
 	var gotBody []byte
 
@@ -66,7 +63,7 @@ func TestOpenSessionAndSubmit(t *testing.T) {
 	mux.HandleFunc("/challenge-response/v1/newSession", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Location", "/challenge-response/v1/session/42")
 		w.WriteHeader(http.StatusCreated)
-		_, _ = io.WriteString(w, `{"nonce":"`+nonce+`"}`)
+		_, _ = io.WriteString(w, `{"nonce":"bm9uY2U="}`)
 	})
 	mux.HandleFunc("/challenge-response/v1/session/42", func(w http.ResponseWriter, r *http.Request) {
 		gotCT = r.Header.Get("Content-Type")
@@ -76,12 +73,14 @@ func TestOpenSessionAndSubmit(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	sessionURL, gotNonce, err := openSession(srv.Client(), srv.URL)
+	vc := &veraisonClient{http: srv.Client(), base: srv.URL}
+
+	sessionURL, nonce, err := vc.openSession()
 	require.NoError(t, err)
 	assert.Equal(t, srv.URL+"/challenge-response/v1/session/42", sessionURL)
-	assert.Equal(t, nonce, gotNonce)
+	assert.Equal(t, "bm9uY2U=", nonce)
 
-	ear, err := submitEvidence(srv.Client(), sessionURL, []byte("EVIDENCE"))
+	ear, err := vc.submit(sessionURL, []byte("EVIDENCE"))
 	require.NoError(t, err)
 	assert.Equal(t, "EAR.JWT.VALUE", string(ear))
 	assert.Equal(t, bundle.EvidenceMediaType, gotCT)

@@ -32,6 +32,25 @@ const (
 	// DetectChannelIdentityMismatch: the evidence submitted over the channel is
 	// for a different device than the channel's client certificate authenticates.
 	DetectChannelIdentityMismatch DetectionKind = "channel-identity-mismatch"
+
+	// Enrollment-phase detections. These occur before a device is pinned, so they
+	// are reported by the collector's enrollment endpoints via Reject.
+
+	// DetectBootstrapCertInvalid: the enrollment channel's client cert does not
+	// chain to a bootstrap/IDevID CA accepted on the enroll routes.
+	DetectBootstrapCertInvalid DetectionKind = "bootstrap-cert-invalid"
+	// DetectEKChainInvalid: the offered EK certificate does not chain to the ST
+	// TPM CA, so the TPM is not provably genuine.
+	DetectEKChainInvalid DetectionKind = "ek-chain-invalid"
+	// DetectEKNotEndorsed: the EK is genuine but is not in the expected inventory
+	// (the ODM endorsement / foundry ownership record) for this device.
+	DetectEKNotEndorsed DetectionKind = "ek-not-endorsed"
+	// DetectCredentialActivationFailed: the device did not recover the challenge
+	// secret, so the AK is not resident on the offered EK.
+	DetectCredentialActivationFailed DetectionKind = "credential-activation-failed"
+	// DetectNodeIDClaimMismatch: the node-id asserted by the bootstrap credential
+	// does not match the node the EK is being bound to.
+	DetectNodeIDClaimMismatch DetectionKind = "node-id-claim-mismatch"
 )
 
 // Detection is a reported channel-control event.
@@ -69,6 +88,14 @@ func (v *Verifier) fire(kind DetectionKind, nodeID, format string, args ...any) 
 		v.onDetect(d)
 	}
 	return d
+}
+
+// Reject fires a detection and returns it as an error. It is exported for the
+// enrollment endpoints: their checks (EK chain, endorsement, credential activation)
+// live outside this package but share the same detection sink, so a rejected
+// enrollment is reported the same way as a rejected channel.
+func (v *Verifier) Reject(kind DetectionKind, nodeID, format string, args ...any) error {
+	return v.fire(kind, nodeID, format, args...)
 }
 
 // VerifyClient runs the pin and EK-binding checks against a client leaf that has
