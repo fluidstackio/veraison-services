@@ -1,8 +1,8 @@
 # TCG-TPM connect-back protocol (design)
 
-Status: **decisions locked** — one open question remains (§9). This specifies the
-device↔collector connect-back model before we build it, per the decision to lock
-the interface first.
+Status: **decisions locked** — interface settled; depends on a separate foundry-side
+ODM endorsement-artifact spec (§9). This specifies the device↔collector connect-back
+model before we build it, per the decision to lock the interface first.
 
 Decisions this encodes:
 - **mTLS throughout**, in two cert tiers: a **bootstrap cert** (bootstrap CA,
@@ -41,6 +41,12 @@ Trust assumptions:
   to enroll. It is a bearer credential, **not** TPM-bound: on its own it opens the
   enroll channel and nothing more. The device's TPM identity is still established
   by the EK chain + credential activation inside that channel.
+- The **ODM endorsement** is the second manufacturer root, independent of ST: a
+  digital artifact signed by the ODM binding each shipped TPM's **EK → chassis
+  serial → model**. Foundry verifies the ODM signature against a pinned ODM key and
+  populates its expected inventory from it, so a device is authorized by
+  supply-chain provenance, not by a human. ST proves *"a genuine TPM with this EK"*;
+  the ODM proves *"a TPM in a box we built and shipped to you."*
 - The **AK** signs quotes. Credential activation at enrollment proves the AK
   resides on the same TPM as the EK; after that, the AK public key provisioned to
   Veraison is the trust anchor and the EK is not needed per-attestation.
@@ -63,6 +69,8 @@ Trust assumptions:
 | bootstrap CA | collector | offline/root | signs bootstrap certs; accepted only on enroll endpoints |
 | enrollment CA | collector | offline/root | signs per-device certs; accepted only on attest endpoints |
 | ST TPM CA | collector | STMicro | chain EK certs |
+| ODM endorsement artifact | foundry | ODM signing key (pinned) | authorize EKs with no human: EK↔serial↔model; populates expected inventory |
+| ODM signing key / CA | foundry | ODM (out-of-band key ceremony) | verify the endorsement artifact |
 | pin registry | collector | written at enrollment | node→certFP + known-good EK hash |
 | AK trust anchor + golden PCRs | Veraison | CoRIM at enrollment | quote appraisal |
 
@@ -102,7 +110,7 @@ which CA signed the presented leaf:
    │    {ek_cert, ak_pub, ak_name}            │                                 │
    │─────────────────────────────────────────▶ 2. chain ek_cert → ST CA        │
    │                                          │    (fail → detection, 403)      │
-   │                                          │    new EK? → HUMAN GATE (§9)     │
+   │                                          │    EK ∉ ODM inventory → reject   │
    │                                          │ 3. makecredential(ek_pub,ak_name)│
    │   {enroll_id, cred_blob, secret_blob}    │    → challenge bound to AK+EK    │
    │◀─────────────────────────────────────────│                                 │
@@ -135,12 +143,14 @@ Notes:
 - **Step 2 EK verification = ST-CA chain + record the known-good EK hash.** The
   hash becomes the pinned value for the device; from here on the pin is the
   known-good, so later checks need no CA walk.
-- **Step 2 human gate**: whether a first-seen EK is held for human approval is the
-  one open policy call — see §9. The bootstrap cert already makes this a
-  foundry-expected device.
-- **Step 6 node-id cross-check**: the node-id claimed by the bootstrap cert must
-  equal the node the EK is being bound to (foundry is the source of truth), so an
-  EK presented on the wrong node's channel is rejected.
+- **Step 2 EK authorization is the ODM endorsement, not a human.** The EK must be
+  present in foundry's ODM-sourced inventory for this node's serial; an EK that is
+  not endorsed is rejected (`ek-not-endorsed`). This replaces the first-seen human
+  gate — see §9. A human approval survives only as an exception path for units with
+  no manifest entry (lab, RMA-before-update).
+- **Step 6 EK/node cross-check**: the presented EK must equal the EK foundry holds
+  for this node (from the ODM manifest), and the bootstrap cert's node-id must match
+  it — so a genuine-but-wrong EK, or an EK on the wrong node's channel, is rejected.
 - **Credential activation (3–6)** is the only place the EK is *used*. `make`
   side is pure crypto over the EK public key (e.g. go-tpm `credactivation`), so
   the collector needs no TPM.
@@ -218,7 +228,7 @@ Reuse `admission.Detection`, plus enrollment-phase kinds:
 |---|---|---|
 | `bootstrap-cert-invalid` | enroll §0 | client cert does not chain to the bootstrap CA |
 | `ek-chain-invalid` | enroll §2 | EK cert does not chain to the ST TPM CA |
-| `ek-unknown` (gated) | enroll §2 | first-seen EK — held for human approval, not a failure |
+| `ek-not-endorsed` | enroll §2 | EK not in foundry's ODM-signed inventory for this serial/node |
 | `credential-activation-failed` | enroll §6 | recovered secret ≠ challenge → AK not on this EK |
 | `node-id-claim-mismatch` | enroll §6 | bootstrap cert node-id ≠ node-id bound to the EK |
 | `malformed-client-cert` | attest A | no node-id / EK SAN |
@@ -286,22 +296,29 @@ Resolved:
 fleet-shared cert): foundry already renders the overlay per device, and it lets the
 collector reject an EK presented on the wrong node's channel (§4 step 6).
 
-### Open
+### Resolved: the human gate is replaced by an ODM endorsement
 
-**Does foundry authorization replace the human gate for first enrollment?** The
-bootstrap cert is foundry's per-device assertion that node X should enroll, and
-enrollment already proves a genuine ST TPM (EK chain) with the AK resident on it
-(credential activation). So a first-seen EK arriving on a valid, foundry-issued
-bootstrap cert *for its own node-id* is already strongly authorized. Two ways to
-go:
+Foundry is populated from a **digital artifact signed by the ODM** that binds each
+shipped TPM's EK to its chassis serial and model. Foundry verifies the ODM
+signature against a pinned ODM key and populates its expected inventory with **no
+human interaction**; enrollment then authorizes a first-seen EK iff it is in that
+inventory for its own serial/node (§4 step 2). This roots first-enrollment trust in
+supply-chain provenance — strictly stronger than TOFU, and automatic. A human
+approval survives only as an **exception path** for units with no manifest entry
+(lab devices, RMA replacements before the manifest is updated).
 
-- **Drop the gate** — zero-touch ZTP; foundry issuing the bootstrap cert *is* the
-  authorization. Simpler onboarding, no human in the loop.
-- **Keep the gate** — defense in depth. The bootstrap cert is a non-TPM-bound
-  bearer credential, so a leaked bootstrap cert *plus* an unexpected genuine ST TPM
-  would otherwise self-enroll; a human TOFU approval on first-seen EKs is the
-  backstop (runbook §07).
+This introduces one new dependency, speced separately (foundry-side, not this
+protocol):
 
-This only affects step 2's gate, not the rest of the flow. Deferred to
-implementation (not blocking the interface): bootstrap key storage on the device
-(overlay file vs TPM-resident) and bootstrap cert revocation/rotation mechanics.
+- **ODM artifact format & content** — proposed COSE_Sign1 over CBOR (matches the
+  evidence bundle), carrying per device `{serial, model, ek_pub | ek_cert}` plus the
+  ODM signature; final shape is bounded by what the ODM (Opengear) can actually
+  emit.
+- **ODM trust-root bootstrap** — how foundry obtains and pins the ODM signing
+  key/CA (a one-time out-of-band key ceremony).
+- **Lifecycle** — per-order/-shipment delivery, RMA/replacement updates, and
+  revocation of a returned or compromised device.
+
+Also deferred to implementation (not blocking the interface): bootstrap key storage
+on the device (overlay file vs TPM-resident) and bootstrap cert revocation/rotation
+mechanics.
