@@ -42,14 +42,18 @@ func main() {
 	}
 }
 
-// dispatch routes to a subcommand. The connect-back daemon uses enroll/attest/
-// renew against the collector; quote is the standalone evidence producer, kept for
-// lab use and because the other commands build on the same TPM quote.
+// dispatch routes to a subcommand. provision does the one-time device-side TPM
+// setup (create/persist the EK and AK, extract the EK cert) that the others take
+// as a precondition; the connect-back daemon uses enroll/attest/renew against the
+// collector; quote is the standalone evidence producer, kept for lab use and
+// because the other commands build on the same TPM quote.
 func dispatch(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: fs-tpm-attestor <quote|enroll|attest|renew> [flags]")
+		return fmt.Errorf("usage: fs-tpm-attestor <provision|quote|enroll|attest|renew> [flags]")
 	}
 	switch args[0] {
+	case "provision":
+		return runProvision(args[1:])
 	case "quote":
 		return runQuote(args[1:])
 	case "enroll":
@@ -59,7 +63,7 @@ func dispatch(args []string) error {
 	case "renew":
 		return runRenew(args[1:])
 	default:
-		return fmt.Errorf("unknown command %q (want quote|enroll|attest|renew)", args[0])
+		return fmt.Errorf("unknown command %q (want provision|quote|enroll|attest|renew)", args[0])
 	}
 }
 

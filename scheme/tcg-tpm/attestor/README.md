@@ -20,6 +20,35 @@ tpm2-tools.
 
 ## Commands
 
+### `provision` — one-time device-side TPM setup (before first enrol)
+
+Create and persist the EK and AK and extract the EK certificate, so a fresh
+CM8100 has the handles and files the other commands take as a precondition.
+The EK is RSA (TCG EK profile; credential activation needs an RSA EK); the AK is
+ECC/sha256/ecdsa, created under the EK whose auth is an endorsement-hierarchy
+policy session (as credential activation uses). The EK certificate is read from
+the TPM's NV index by default (`0x01c00002`, the RSA EK cert on an ST TPM).
+
+```bash
+fs-tpm-attestor provision \
+  --tpm         device:/dev/tpmrm0 \
+  --ek-ctx      0x81010001 \        # EK persisted here (enroll --ek-ctx)
+  --ak-ctx      0x81010002 \        # AK persisted here (enroll/attest --ak-ctx)
+  --ek-nv-index 0x01c00002 \        # or --ek-cert-from-service to use tpm2_getekcertificate
+  --out-ek-cert ./ek.crt \          # EK cert PEM (enroll --ek-cert)
+  --out-ak-pub  ./ak.pub --out-ak-name ./ak.name
+```
+
+It runs, in order: `tpm2_createek` → `tpm2_evictcontrol` (EK → `--ek-ctx`);
+`tpm2_nvread` (or `tpm2_getekcertificate`) → validate + wrap the cert to PEM;
+`tpm2_startauthsession --policy-session` → `tpm2_policysecret -c e` →
+`tpm2_createak` → `tpm2_evictcontrol` (AK → `--ak-ctx`). The flags line up with
+`enroll`/`attest`, so provision then enrol with the same paths and handles:
+
+```bash
+fs-tpm-attestor enroll --ek-cert ./ek.crt --ek-ctx 0x81010001 --ak-ctx 0x81010002 ...
+```
+
 ### `enroll` — earn a per-device credential (once, or after a revoke)
 
 Present the bootstrap/IDevID credential, prove the TPM via credential activation,
@@ -75,3 +104,7 @@ fs-tpm-attestor quote --node-id og-cm8100-0001 --nonce "<base64>" --out -
 - **Disposable credential.** The per-device cert is short-lived and renewable; if it
   is revoked, re-run `enroll` — the hardware root of trust re-earns it unattended.
 - The quote is read-only on the TPM, so it shifts no PCR.
+- **Provision once.** `provision` persists the EK and AK at their handles; re-running
+  it fails at `tpm2_evictcontrol` if a handle is already occupied (the key is already
+  there). tpm2-tools flag spellings are the common forms and are confirmed per device
+  in the lab.
