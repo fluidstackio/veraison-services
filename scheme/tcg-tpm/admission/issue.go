@@ -63,7 +63,11 @@ func IssueClientCert(p IssueParams) (*IssuedClient, error) {
 		return nil, fmt.Errorf("generating client key: %w", err)
 	}
 
-	der, cert, entry, err := signClient(p.NodeID, key.Public(), p.EKPub, p.AKPub, p.CACert, p.CAKey, p.Validity)
+	ekSHA, err := EKSHA256(p.EKPub)
+	if err != nil {
+		return nil, err
+	}
+	der, cert, entry, err := signClient(p.NodeID, key.Public(), ekSHA, akSHA256(p.AKPub), p.CACert, p.CAKey, p.Validity)
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +132,11 @@ func SignClientCSR(p CSRIssueParams) (*IssuedCert, error) {
 		return nil, fmt.Errorf("EK public key is required")
 	}
 
-	der, cert, entry, err := signClient(p.NodeID, p.CSR.PublicKey, p.EKPub, p.AKPub, p.CACert, p.CAKey, p.Validity)
+	ekSHA, err := EKSHA256(p.EKPub)
+	if err != nil {
+		return nil, err
+	}
+	der, cert, entry, err := signClient(p.NodeID, p.CSR.PublicKey, ekSHA, akSHA256(p.AKPub), p.CACert, p.CAKey, p.Validity)
 	if err != nil {
 		return nil, err
 	}
@@ -139,9 +147,66 @@ func SignClientCSR(p CSRIssueParams) (*IssuedCert, error) {
 	}, nil
 }
 
-// signClient is the shared issuance core: it builds the EK-bound client-auth
-// template for subjectPub, signs it with the enrollment CA, and derives the pin.
-func signClient(nodeID string, subjectPub, ekPub, akPub crypto.PublicKey, caCert *x509.Certificate, caKey crypto.Signer, validity time.Duration) ([]byte, *x509.Certificate, Entry, error) {
+// RenewParams renews a per-device client certificate from a fresh device CSR,
+// reusing the EK binding established at enrollment. Routine renewal happens over
+// the device's live mTLS channel and must not re-run credential activation, so we
+// work from the EK fingerprint recorded in the pin rather than the EK public key
+// (which the collector does not retain).
+type RenewParams struct {
+	// NodeID is the device identity, taken from its current (verified) channel cert.
+	NodeID string
+	// CSR is the device-generated request for the replacement credential.
+	CSR *x509.CertificateRequest
+	// EKSHA256 is the device's EK fingerprint from its pin; the new cert carries the
+	// same EK binding, so the channel verifier keeps matching the enrolled EK.
+	EKSHA256 string
+	// AKSHA256 optionally carries the AK fingerprint through to the new pin.
+	AKSHA256 string
+	// CACert / CAKey sign the client certificate (the enrollment CA).
+	CACert *x509.Certificate
+	CAKey  crypto.Signer
+	// Validity is the certificate lifetime; defaults to 90 days if zero.
+	Validity time.Duration
+}
+
+// RenewClientCSR signs a replacement per-device certificate for an already-enrolled
+// device, carrying the same node-id and EK binding. It does not require the EK
+// public key or credential activation: the device proved it holds the key by
+// presenting the current credential on the mTLS channel this renewal arrives over.
+func RenewClientCSR(p RenewParams) (*IssuedCert, error) {
+	if p.CSR == nil {
+		return nil, fmt.Errorf("CSR is required")
+	}
+	if err := p.CSR.CheckSignature(); err != nil {
+		return nil, fmt.Errorf("CSR signature is invalid: %w", err)
+	}
+	der, cert, entry, err := signClient(p.NodeID, p.CSR.PublicKey, p.EKSHA256, p.AKSHA256, p.CACert, p.CAKey, p.Validity)
+	if err != nil {
+		return nil, err
+	}
+	return &IssuedCert{
+		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		Cert:    cert,
+		Entry:   entry,
+	}, nil
+}
+
+// akSHA256 returns the AK SPKI fingerprint, or "" if the key is nil or unusable.
+func akSHA256(akPub crypto.PublicKey) string {
+	if akPub == nil {
+		return ""
+	}
+	if s, err := EKSHA256(akPub); err == nil {
+		return s
+	}
+	return ""
+}
+
+// signClient is the shared issuance core: it builds the client-auth template bound
+// to the node-id and EK fingerprint for subjectPub, signs it with the enrollment
+// CA, and derives the pin. It is keyed by the EK fingerprint (not the EK public
+// key) so renewal, which only has the pinned fingerprint, shares the same path.
+func signClient(nodeID string, subjectPub crypto.PublicKey, ekSHA256, akSHA256 string, caCert *x509.Certificate, caKey crypto.Signer, validity time.Duration) ([]byte, *x509.Certificate, Entry, error) {
 	if nodeID == "" {
 		return nil, nil, Entry{}, fmt.Errorf("node id is required")
 	}
@@ -155,11 +220,7 @@ func signClient(nodeID string, subjectPub, ekPub, akPub crypto.PublicKey, caCert
 		validity = 90 * 24 * time.Hour
 	}
 
-	ekSHA, err := EKSHA256(ekPub)
-	if err != nil {
-		return nil, nil, Entry{}, err
-	}
-	sans, err := ClientSANs(nodeID, ekSHA)
+	sans, err := ClientSANs(nodeID, ekSHA256)
 	if err != nil {
 		return nil, nil, Entry{}, err
 	}
@@ -194,14 +255,10 @@ func signClient(nodeID string, subjectPub, ekPub, akPub crypto.PublicKey, caCert
 	entry := Entry{
 		NodeID:           nodeID,
 		ClientCertSHA256: CertSHA256(cert),
-		EKSHA256:         ekSHA,
+		EKSHA256:         ekSHA256,
+		AKSHA256:         akSHA256,
 		NotAfter:         cert.NotAfter.UTC().Format(time.RFC3339),
 		EnrolledAt:       now.UTC().Format(time.RFC3339),
-	}
-	if akPub != nil {
-		if akSHA, err := EKSHA256(akPub); err == nil {
-			entry.AKSHA256 = akSHA
-		}
 	}
 	return der, cert, entry, nil
 }

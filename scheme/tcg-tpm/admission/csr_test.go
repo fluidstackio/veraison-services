@@ -103,6 +103,46 @@ func TestSignClientCSR_RejectsTamperedCSR(t *testing.T) {
 	}
 }
 
+func TestRenewClientCSR_KeepsNodeAndEKBinding(t *testing.T) {
+	caCert, caKey, _ := newCA(t)
+	ek := newEK(t)
+	wantEK, _ := EKSHA256(ek)
+
+	// Enroll once.
+	csr1, _ := deviceCSR(t)
+	first, err := SignClientCSR(CSRIssueParams{
+		NodeID: "og-cm8100-0007", CSR: csr1, EKPub: ek, CACert: caCert, CAKey: caKey,
+	})
+	if err != nil {
+		t.Fatalf("SignClientCSR: %v", err)
+	}
+
+	// Renew from a fresh device CSR, with only the pinned EK fingerprint on hand.
+	csr2, _ := deviceCSR(t)
+	renewed, err := RenewClientCSR(RenewParams{
+		NodeID:   first.Entry.NodeID,
+		CSR:      csr2,
+		EKSHA256: first.Entry.EKSHA256,
+		CACert:   caCert,
+		CAKey:    caKey,
+	})
+	if err != nil {
+		t.Fatalf("RenewClientCSR: %v", err)
+	}
+
+	gotNode, _ := NodeIDFromCert(renewed.Cert)
+	gotEK, _ := EKSHA256FromCert(renewed.Cert)
+	if gotNode != "og-cm8100-0007" || gotEK != wantEK {
+		t.Fatalf("renewed cert lost its binding: node=%q ek=%q", gotNode, gotEK)
+	}
+	if renewed.Entry.ClientCertSHA256 == first.Entry.ClientCertSHA256 {
+		t.Fatalf("renewed cert should be a distinct credential (new fingerprint)")
+	}
+	if renewed.Entry.EKSHA256 != wantEK {
+		t.Fatalf("renewed pin EK = %q, want %q", renewed.Entry.EKSHA256, wantEK)
+	}
+}
+
 func TestChainsTo_RejectsForeignCA(t *testing.T) {
 	caCert, caKey, pool := newCA(t)
 	_, _, otherPool := newCA(t)
