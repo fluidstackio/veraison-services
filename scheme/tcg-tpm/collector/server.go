@@ -52,6 +52,12 @@ type collector struct {
 	provision *provClient // nil = provisioning at enrollment disabled
 	events    *events.Recorder
 
+	// endorsements is the latest-EAR store that backs the services API; always
+	// set. servicesPool is the CA whose clients may read it; nil when the
+	// services listener is disabled.
+	endorsements *endorsementStore
+	servicesPool *x509.CertPool
+
 	pending sync.Map // enroll_id -> *pendingEnroll
 	attests sync.Map // attest_id -> *pendingAttest
 }
@@ -375,6 +381,14 @@ func (c *collector) handleAttestEvidence(w http.ResponseWriter, r *http.Request,
 		NodeID: b.NodeID, Phase: events.PhaseAttest, Action: events.ActionAttestEvidence,
 		Result: events.ResultOK, Tier: tier, Detail: tier,
 	})
+	// Record the latest endorsement for the services API before the EAR bytes are
+	// wrapped below, so the store keeps the signed EAR verbatim. Platform comes from
+	// the pin, if the device is still enrolled.
+	var platform string
+	if entry, ok := c.reg.ByNodeID(b.NodeID); ok {
+		platform = entry.Platform
+	}
+	c.endorsements.put(b.NodeID, tier, platform, time.Now(), ear)
 	// The EAR is passed through verbatim. If the verifier returned something that is
 	// not itself JSON (e.g. a bare JWT), wrap it as a JSON string so the response
 	// stays well-formed.

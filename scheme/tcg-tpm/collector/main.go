@@ -101,6 +101,23 @@ func run() error {
 	}
 	defer rec.Close()
 
+	endorsements, err := newEndorsementStore(f.endorsementFile)
+	if err != nil {
+		return err
+	}
+
+	// The services API runs on a SEPARATE listener (own port, own client CA) rather
+	// than a route group on the device-facing listener: it keeps the blast radius
+	// isolated -- a services client never shares a handshake surface with devices,
+	// and the two can be firewalled apart -- at the cost of one extra listener.
+	var servicesPool *x509.CertPool
+	if f.servicesListen != "" {
+		servicesPool, err = loadPool(f.servicesCACert)
+		if err != nil {
+			return fmt.Errorf("services CA: %w", err)
+		}
+	}
+
 	c := &collector{
 		enrollmentCA:  enrollCA,
 		enrollmentKey: enrollKey,
@@ -116,6 +133,8 @@ func run() error {
 		veraison:      vc,
 		provision:     prov,
 		events:        rec,
+		endorsements:  endorsements,
+		servicesPool:  servicesPool,
 	}
 	c.verifier = admission.NewVerifier(reg, func(d admission.Detection) {
 		log.Printf("DETECTION %s", d.Error())
@@ -135,6 +154,23 @@ func run() error {
 		Handler:   c.handler(),
 		TLSConfig: admission.ServerTLSConfigMultiCA(serverCert, clientCAs),
 	}
+
+	// The services listener, if enabled, reuses the server identity but accepts only
+	// clients chaining to the services CA -- the device CAs are not in its pool.
+	if f.servicesListen != "" {
+		ssrv := &http.Server{
+			Addr:      f.servicesListen,
+			Handler:   c.servicesHandler(),
+			TLSConfig: admission.ServerTLSConfigMultiCA(serverCert, servicesPool),
+		}
+		log.Printf("fs-tpm-collector services API listening on %s", f.servicesListen)
+		go func() {
+			if err := ssrv.ListenAndServeTLS("", ""); err != nil {
+				log.Fatalf("services listener: %v", err)
+			}
+		}()
+	}
+
 	log.Printf("fs-tpm-collector listening on %s (pins: %s)", f.listen, f.pinFile)
 	return srv.ListenAndServeTLS("", "")
 }

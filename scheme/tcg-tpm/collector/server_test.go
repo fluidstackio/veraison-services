@@ -194,6 +194,7 @@ func setup(t *testing.T) *testEnv {
 	reg := admission.NewRegistry()
 	fv := fakeVeraison(t)
 	rec, _ := events.NewRecorder("", 100)
+	endorsements, _ := newEndorsementStore("")
 
 	enrollPool := x509.NewCertPool()
 	enrollPool.AddCert(enrollCA)
@@ -216,6 +217,7 @@ func setup(t *testing.T) *testEnv {
 		verifier:      admission.NewVerifier(reg, nil),
 		veraison:      &veraisonClient{http: fv.Client(), base: fv.URL},
 		events:        rec,
+		endorsements:  endorsements,
 	}
 
 	srv := httptest.NewUnstartedServer(c.handler())

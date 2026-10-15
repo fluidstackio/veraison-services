@@ -84,6 +84,38 @@ fs-dash-export --events ./events.jsonl --pins ./pins.json --out ./dash/
 
 The log is also kept in memory (a bounded ring) for a future operator endpoint.
 
+## Services API (endorsement query)
+
+The collector relays each EAR to the device, but other services — a PEP, foundry,
+or the tailnet controller — need to ask "is device *N* currently attested, and
+what's its endorsement?". With `--services-listen` it serves a small **mTLS REST
+API** for exactly that, on its **own listener and port**, guarded by its **own
+client CA** (`--services-ca-cert`). The separate listener keeps the services blast
+radius isolated from the device-facing one: a services consumer never shares a
+handshake surface with devices, and the two can be firewalled apart. The latest EAR
+per device is kept in an in-memory store, optionally persisted to JSON with
+`--endorsement-file` (loaded on start).
+
+```bash
+fs-tpm-collector ... \
+  --services-listen   :9444 \
+  --services-ca-cert  ./pki/services-ca.crt \   # clients must chain to this CA
+  --endorsement-file  ./endorsements.json        # optional; in-memory otherwise
+```
+
+- `GET /v1/devices/{node}/endorsement` — the latest stored EAR for a device,
+  **verbatim and signed**, plus `{node_id, tier, platform, at}`. Returning the
+  signed EAR lets the consumer verify it **independently** (zero-trust) rather than
+  trust the collector's say-so — the design's PEP boundary
+  ([`../docs/connect-back-protocol.md`](../docs/connect-back-protocol.md) §5, §9).
+  `404` if the device has never attested. The `ear` field is passed through: a JSON
+  EAR is embedded as-is, a bare JWT is embedded as a JSON string.
+- `GET /v1/devices` — a `{"devices": [...]}` summary (`node_id`, `tier`, `at`) of
+  every device with a recorded attestation, for a dashboard or PEP.
+
+Envelopes are JSON. Clients must present a certificate chaining to the services CA;
+the device bootstrap/enrollment CAs are not trusted on this listener.
+
 ## Build
 
 ```bash

@@ -24,6 +24,10 @@ type flags struct {
 	ekAllowlist string
 	eventsFile  string
 
+	servicesListen  string
+	servicesCACert  string
+	endorsementFile string
+
 	veraisonURL        string
 	veraisonClientCert string
 	veraisonClientKey  string
@@ -48,6 +52,9 @@ func parseFlags() *flags {
 	flag.StringVar(&f.pinFile, "pin-file", "pins.json", "pin registry JSON")
 	flag.StringVar(&f.ekAllowlist, "ek-allowlist", "", "optional file of endorsed EK sha-256 fingerprints, one per line (the ODM/foundry inventory); omit to disable (lab)")
 	flag.StringVar(&f.eventsFile, "events-file", "", "optional JSONL interaction log for the dashboard; omit to keep events in memory only")
+	flag.StringVar(&f.servicesListen, "services-listen", "", "optional address for the services-facing endorsement API (its own listener/port); omit to disable")
+	flag.StringVar(&f.servicesCACert, "services-ca-cert", "", "CA PEM whose clients may read the services API (required with --services-listen)")
+	flag.StringVar(&f.endorsementFile, "endorsement-file", "", "optional JSON file to persist the latest-EAR store across restarts; omit to keep it in memory only")
 	flag.StringVar(&f.veraisonURL, "veraison-url", "", "Veraison verification base URL (required)")
 	flag.StringVar(&f.veraisonClientCert, "veraison-client-cert", "", "collector's client cert to Veraison, PEM (required)")
 	flag.StringVar(&f.veraisonClientKey, "veraison-client-key", "", "collector's client key to Veraison, PEM (required)")
@@ -77,6 +84,8 @@ func (f *flags) validate() error {
 		return fmt.Errorf("--veraison-client-cert and --veraison-client-key are required")
 	case f.veraisonCA == "" && f.veraisonPin == "":
 		return fmt.Errorf("one of --veraison-ca or --veraison-pin is required")
+	case f.servicesListen != "" && f.servicesCACert == "":
+		return fmt.Errorf("--services-ca-cert is required with --services-listen")
 	}
 	return nil
 }
