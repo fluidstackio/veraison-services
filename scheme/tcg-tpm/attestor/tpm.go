@@ -5,10 +5,19 @@ package main
 
 import (
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
+)
+
+// tpm2-tools' credential file ("versioned" format expected by tpm2_activatecredential
+// -i): a big-endian magic and version header, then the marshaled TPM2B_ID_OBJECT and
+// TPM2B_ENCRYPTED_SECRET.
+const (
+	makeCredentialMagic   uint32 = 0xBADCC0DE
+	makeCredentialVersion uint32 = 1
 )
 
 // tpmAgent is the set of device-side TPM operations the connect-back flows need.
@@ -106,11 +115,17 @@ func (a *execAgent) ActivateCredential(credBlob, secretBlob []byte) ([]byte, err
 	}
 	defer cleanup()
 
-	// tpm2_makecredential's output file is the TPM2B_ID_OBJECT followed by the
-	// TPM2B_ENCRYPTED_SECRET; the collector returns those two blobs, so concatenate
-	// them for tpm2_activatecredential -i.
+	// tpm2_activatecredential -i expects tpm2-tools' versioned credential file: an
+	// 8-byte big-endian header (magic 0xBADCC0DE, version 1) followed by the
+	// TPM2B_ID_OBJECT and TPM2B_ENCRYPTED_SECRET. The collector returns those two
+	// TPM2B blobs; prepend the header so the tool accepts them (it otherwise rejects
+	// the raw blobs with "did not match expected magic").
+	hdr := make([]byte, 8)
+	binary.BigEndian.PutUint32(hdr[0:4], makeCredentialMagic)
+	binary.BigEndian.PutUint32(hdr[4:8], makeCredentialVersion)
 	credFile := filepath.Join(work, "cred.bin")
-	if err := os.WriteFile(credFile, append(append([]byte{}, credBlob...), secretBlob...), 0o600); err != nil {
+	blob := append(append(append([]byte{}, hdr...), credBlob...), secretBlob...)
+	if err := os.WriteFile(credFile, blob, 0o600); err != nil {
 		return nil, fmt.Errorf("writing credential blob: %w", err)
 	}
 
