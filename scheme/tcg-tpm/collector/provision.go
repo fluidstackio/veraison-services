@@ -23,8 +23,12 @@ import (
 // (scheme/tcg-tpm/corim.go); it is duplicated here so the collector need not pull
 // the verifier stack in just to name it.
 const (
-	provProfile    = "tag:fluidstack.io,2026:veraison/tcg-tpm"
-	provMediaType  = "application/corim-unsigned+cbor"
+	provProfile = "tag:fluidstack.io,2026:veraison/tcg-tpm"
+	// Unsigned-CoRIM media type Veraison registers per profile
+	// (handler/schemeimplementationwrapper.go: `application/rim+cbor; profile="…"`).
+	// The profile parameter selects the scheme's endorsement handler, so it must be
+	// present on the Content-Type.
+	provMediaType  = "application/rim+cbor"
 	provSubmitPath = "/endorsement-provisioning/v1/submit"
 )
 
@@ -95,7 +99,7 @@ func (p *provClient) submit(corimCBOR []byte) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", provMediaType)
+	req.Header.Set("Content-Type", fmt.Sprintf(`%s; profile="%s"`, provMediaType, provProfile))
 	resp, err := p.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("submitting CoRIM: %w", err)

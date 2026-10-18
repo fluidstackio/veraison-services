@@ -14,6 +14,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -52,8 +53,9 @@ func TestBuildAKAnchorCoRIM(t *testing.T) {
 func TestProvClientSubmit(t *testing.T) {
 	// Success: 200, no body.
 	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Content-Type") != provMediaType {
-			t.Errorf("content-type = %q", r.Header.Get("Content-Type"))
+		want := fmt.Sprintf(`%s; profile="%s"`, provMediaType, provProfile)
+		if r.Header.Get("Content-Type") != want {
+			t.Errorf("content-type = %q, want %q", r.Header.Get("Content-Type"), want)
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.WriteHeader(http.StatusOK)
