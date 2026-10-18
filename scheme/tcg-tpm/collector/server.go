@@ -155,6 +155,9 @@ func (c *collector) handleEnrollEK(w http.ResponseWriter, r *http.Request, leaf 
 		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("ek_cert_pem: %v", err))
 		return
 	}
+	// TPM EK certs carry a critical SAN (directoryName of TPM device attributes)
+	// that Go's x509 leaves unhandled; accept it so the chain can verify.
+	admission.AllowTPMEKCriticalExtensions(ekCert)
 	if _, err := ekCert.Verify(x509.VerifyOptions{
 		Roots:     c.stCAPool,
 		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},

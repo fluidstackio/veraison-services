@@ -6,10 +6,33 @@ package admission
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/asn1"
 	"fmt"
 	"strings"
 	"time"
 )
+
+// oidSubjectAltName is the X.509 subjectAltName extension OID (RFC 5280 4.2.1.6).
+var oidSubjectAltName = asn1.ObjectIdentifier{2, 5, 29, 17}
+
+// AllowTPMEKCriticalExtensions clears the critical subjectAltName from a TPM EK
+// certificate's unhandled-extension set so x509.Verify can chain it. The TCG EK
+// Credential Profile mandates a *critical* SAN whose sole entry is a directoryName
+// of TPM device attributes (tcg-tpm-manufacturer/model/version, 2.23.133.2.x) --
+// a GeneralName type Go's x509 does not parse, so it lands in
+// UnhandledCriticalExtensions and verification fails with "unhandled critical
+// extension". Dropping just this OID lets the (fully checked) signature chain
+// verify while still rejecting any other unexpected critical extension.
+func AllowTPMEKCriticalExtensions(cert *x509.Certificate) {
+	kept := cert.UnhandledCriticalExtensions[:0]
+	for _, oid := range cert.UnhandledCriticalExtensions {
+		if oid.Equal(oidSubjectAltName) {
+			continue
+		}
+		kept = append(kept, oid)
+	}
+	cert.UnhandledCriticalExtensions = kept
+}
 
 // DetectionKind classifies a channel-control failure. Each value is a thing the
 // public side treats as a security event, not a routine error.
