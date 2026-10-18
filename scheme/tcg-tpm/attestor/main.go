@@ -49,7 +49,7 @@ func main() {
 // because the other commands build on the same TPM quote.
 func dispatch(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: fs-tpm-attestor <provision|quote|enroll|attest|renew> [flags]")
+		return fmt.Errorf("usage: fs-tpm-attestor <provision|quote|enroll|attest|renew|baseline> [flags]")
 	}
 	switch args[0] {
 	case "provision":
@@ -62,8 +62,10 @@ func dispatch(args []string) error {
 		return runAttest(args[1:])
 	case "renew":
 		return runRenew(args[1:])
+	case "baseline":
+		return runBaseline(args[1:])
 	default:
-		return fmt.Errorf("unknown command %q (want provision|quote|enroll|attest|renew)", args[0])
+		return fmt.Errorf("unknown command %q (want provision|quote|enroll|attest|renew|baseline)", args[0])
 	}
 }
 

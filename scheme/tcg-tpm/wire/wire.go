@@ -36,6 +36,20 @@ const (
 // answers.
 const QueryAttestID = "attest_id"
 
+// Baseline (TOFU golden-measurement ingestion) paths, served by fs-tpm-baseline.
+// A device the collector already enrolled connects back here once to record its
+// own measurements as the golden reference for its firmware class; see
+// cmd/fs-tpm-baseline.
+const (
+	// PathBaselineChallenge issues a fresh nonce for the baseline quote.
+	PathBaselineChallenge = "/v1/baseline/challenge"
+	// PathBaselineMeasurements submits the signed quote whose PCRs become golden.
+	PathBaselineMeasurements = "/v1/baseline/measurements"
+)
+
+// QueryBaselineID names the single-use baseline session the measurements belong to.
+const QueryBaselineID = "baseline_id"
+
 // EnrollEKRequest is the body of POST /v1/enroll/ek.
 type EnrollEKRequest struct {
 	// EKCertPEM is the device's EK certificate (chains to the ST TPM CA).
@@ -112,4 +126,30 @@ type Detection struct {
 type ErrorResponse struct {
 	Detection *Detection `json:"detection,omitempty"`
 	Error     string     `json:"error,omitempty"`
+}
+
+// BaselineChallengeResponse is the body of GET /v1/baseline/challenge: a fresh
+// nonce the device quotes over so the baseline server can prove the measurements
+// are a live TPM signature, not a replay.
+type BaselineChallengeResponse struct {
+	BaselineID string `json:"baseline_id"`
+	NonceB64   string `json:"nonce_b64"`
+}
+
+// BaselineMeasurementsRequest is the body of POST /v1/baseline/measurements: the
+// signed quote bundle whose PCRs are to be recorded as golden, plus the AK public
+// key the quote is verified against (cross-checked to the AK pinned at enrollment).
+type BaselineMeasurementsRequest struct {
+	// BundleB64 is the CBOR evidence bundle (bundle.Bundle), standard base64.
+	BundleB64 string `json:"bundle_b64"`
+	// AKPubPEM is the device's attestation public key, PEM SPKI.
+	AKPubPEM string `json:"ak_pub_pem"`
+}
+
+// BaselineResponse is the 200 body of POST /v1/baseline/measurements: what was
+// recorded as the firmware class's golden PCRs.
+type BaselineResponse struct {
+	Class       string `json:"class"`
+	PCRs        []int  `json:"pcrs"`
+	Provisioned bool   `json:"provisioned"`
 }
