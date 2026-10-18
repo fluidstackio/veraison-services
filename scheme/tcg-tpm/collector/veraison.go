@@ -84,7 +84,8 @@ func newVeraisonClient(certPath, keyPath, caPath, serverPin, base string) (*vera
 // openSession opens a challenge-response session and returns its URL and the nonce
 // as the base64 string the verifier issued (passed straight through to the device).
 func (vc *veraisonClient) openSession() (sessionURL, nonceB64 string, err error) {
-	resp, err := vc.http.Post(vc.base+"/challenge-response/v1/newSession?nonceSize=32", "application/json", nil)
+	newSessionURL := vc.base + "/challenge-response/v1/newSession"
+	resp, err := vc.http.Post(newSessionURL+"?nonceSize=32", "application/json", nil)
 	if err != nil {
 		return "", "", fmt.Errorf("newSession: %w", err)
 	}
@@ -98,7 +99,10 @@ func (vc *veraisonClient) openSession() (sessionURL, nonceB64 string, err error)
 	if loc == "" {
 		return "", "", fmt.Errorf("newSession returned no Location header")
 	}
-	if sessionURL, err = resolveRef(vc.base, loc); err != nil {
+	// The Location is relative to the newSession request URL (e.g. "session/<id>"),
+	// not to the API root, so resolve it against the request URL -- otherwise the
+	// "/challenge-response/v1" prefix is dropped and the submit 404s.
+	if sessionURL, err = resolveRef(newSessionURL, loc); err != nil {
 		return "", "", err
 	}
 
