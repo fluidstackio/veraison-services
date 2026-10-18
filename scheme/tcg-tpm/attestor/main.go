@@ -156,7 +156,7 @@ func quoteBundle(cfg quoteConfig, nonce []byte) ([]byte, error) {
 	// 2. Read the raw per-register values. Order with the quote does not matter:
 	//    the scheme re-derives the composite digest from these and fails closed
 	//    if they are not the values the quote signed.
-	pcrOut, err := output(cfg.pcrreadCmd, cfg.pcrs)
+	pcrOut, err := output(cfg.pcrreadCmd, "-T", cfg.tpm, cfg.pcrs)
 	if err != nil {
 		return nil, fmt.Errorf("tpm2_pcrread: %w", err)
 	}
