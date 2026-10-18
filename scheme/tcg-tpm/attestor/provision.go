@@ -42,8 +42,6 @@ type provisionConfig struct {
 	nvreadCmd           string
 	getekcertificateCmd string
 	createakCmd         string
-	startauthsessionCmd string
-	policysecretCmd     string
 	flushcontextCmd     string
 }
 
@@ -74,8 +72,6 @@ func parseProvisionConfig(args []string) provisionConfig {
 		nvreadCmd           = fs.String("nvread-cmd", "tpm2_nvread", "tpm2_nvread binary")
 		getekcertificateCmd = fs.String("getekcertificate-cmd", "tpm2_getekcertificate", "tpm2_getekcertificate binary")
 		createakCmd         = fs.String("createak-cmd", "tpm2_createak", "tpm2_createak binary")
-		startauthsessionCmd = fs.String("startauthsession-cmd", "tpm2_startauthsession", "tpm2_startauthsession binary")
-		policysecretCmd     = fs.String("policysecret-cmd", "tpm2_policysecret", "tpm2_policysecret binary")
 		flushcontextCmd     = fs.String("flushcontext-cmd", "tpm2_flushcontext", "tpm2_flushcontext binary")
 	)
 	_ = fs.Parse(args)
@@ -86,8 +82,7 @@ func parseProvisionConfig(args []string) provisionConfig {
 		outEKCert: *outEKCert, outAKPub: *outAKPub, outAKName: *outAKName, work: *workDir,
 		createekCmd: *createekCmd, evictcontrolCmd: *evictcontrolCmd,
 		nvreadCmd: *nvreadCmd, getekcertificateCmd: *getekcertificateCmd,
-		createakCmd: *createakCmd, startauthsessionCmd: *startauthsessionCmd,
-		policysecretCmd: *policysecretCmd, flushcontextCmd: *flushcontextCmd,
+		createakCmd: *createakCmd, flushcontextCmd: *flushcontextCmd,
 	}
 }
 
@@ -108,7 +103,6 @@ func provision(cfg provisionConfig) error {
 	ekPub := filepath.Join(work, "ek.pub")
 	ekDER := filepath.Join(work, "ek.der")
 	akCtx := filepath.Join(work, "ak.ctx")
-	sess := filepath.Join(work, "session.ctx")
 
 	// 1. Create the EK and persist it. The EK is RSA (TCG EK profile); credential
 	//    activation needs an RSA EK. evictcontrol fails if the handle is already
@@ -118,6 +112,11 @@ func provision(cfg provisionConfig) error {
 	}
 	if err := runCmd(cfg.evictcontrolCmd, evictControlArgs(cfg.tpm, ekCtx, cfg.ekHandle)...); err != nil {
 		return fmt.Errorf("tpm2_evictcontrol (EK -> %s): %w", cfg.ekHandle, err)
+	}
+	// Flush the transient EK now that it is persisted: TPMs have only a few transient
+	// object slots, and createak (below) needs them free or fails with OBJECT_MEMORY.
+	if err := runCmd(cfg.flushcontextCmd, "-T", cfg.tpm, "-t"); err != nil {
+		return fmt.Errorf("tpm2_flushcontext (transient objects): %w", err)
 	}
 
 	// 2. Extract the EK certificate: from the TPM NV index by default, or from the
@@ -144,23 +143,22 @@ func provision(cfg provisionConfig) error {
 		return fmt.Errorf("writing %s: %w", cfg.outEKCert, err)
 	}
 
-	// 3. Create the AK under the EK and persist it. The EK is the parent, so its
-	//    auth is an endorsement-hierarchy policy session (startauthsession
-	//    --policy-session, policysecret -c e), exactly as ActivateCredential does.
-	if err := runCmd(cfg.startauthsessionCmd, startAuthSessionArgs(cfg.tpm, sess)...); err != nil {
-		return fmt.Errorf("tpm2_startauthsession: %w", err)
-	}
-	defer runCmd(cfg.flushcontextCmd, flushContextArgs(cfg.tpm, sess)...) //nolint:errcheck
-	if err := runCmd(cfg.policysecretCmd, policySecretEArgs(cfg.tpm, sess)...); err != nil {
-		return fmt.Errorf("tpm2_policysecret: %w", err)
-	}
+	// 3. Create the AK under the EK and persist it. tpm2_createak satisfies the EK's
+	//    endorsement-hierarchy policy itself, so no explicit policy session is built
+	//    here (modern tpm2-tools; its -P is the endorsement auth, not a session).
 	if err := runCmd(cfg.createakCmd,
-		createAKArgs(cfg.tpm, cfg.ekHandle, akCtx, cfg.outAKPub, cfg.outAKName, sess)...,
+		createAKArgs(cfg.tpm, cfg.ekHandle, akCtx, cfg.outAKPub, cfg.outAKName)...,
 	); err != nil {
 		return fmt.Errorf("tpm2_createak: %w", err)
 	}
 	if err := runCmd(cfg.evictcontrolCmd, evictControlArgs(cfg.tpm, akCtx, cfg.akHandle)...); err != nil {
 		return fmt.Errorf("tpm2_evictcontrol (AK -> %s): %w", cfg.akHandle, err)
+	}
+	// Leave the TPM with no transient objects: the AK and EK now live at persistent
+	// handles, and a leftover transient (which survives this process's exit until the
+	// next TPM reset) would starve later createak/activatecredential of object slots.
+	if err := runCmd(cfg.flushcontextCmd, "-T", cfg.tpm, "-t"); err != nil {
+		return fmt.Errorf("tpm2_flushcontext (transient objects): %w", err)
 	}
 
 	src := "NV " + cfg.nvIndex
@@ -211,32 +209,16 @@ func getEKCertArgs(tpm, out string) []string {
 	return []string{"-T", tpm, "-o", out}
 }
 
-// startAuthSessionArgs builds the endorsement-hierarchy policy session, matching
-// ActivateCredential.
-func startAuthSessionArgs(tpm, sess string) []string {
-	return []string{"-T", tpm, "--policy-session", "-S", sess}
-}
-
-// policySecretEArgs binds the session to the endorsement hierarchy (-c e).
-func policySecretEArgs(tpm, sess string) []string {
-	return []string{"-T", tpm, "-S", sess, "-c", "e"}
-}
-
-// createAKArgs builds the AK under the EK: ECC, sha256, ecdsa, with the EK's auth
-// supplied as the endorsement policy session (-P session:...). The public key is
-// written as PEM and the TPM name alongside it.
-func createAKArgs(tpm, ekParent, akCtx, akPub, akName, sess string) []string {
+// createAKArgs builds the AK under the EK: ECC, sha256, ecdsa. tpm2_createak runs
+// the EK's endorsement-hierarchy policy internally, so no policy session is passed;
+// its -P is the (empty) endorsement auth, which must not be a session. The public
+// key is written as PEM and the TPM name alongside it.
+func createAKArgs(tpm, ekParent, akCtx, akPub, akName string) []string {
 	return []string{
 		"-T", tpm,
 		"-C", ekParent,
 		"-c", akCtx,
 		"-G", "ecc", "-g", "sha256", "-s", "ecdsa",
 		"-u", akPub, "-f", "pem", "-n", akName,
-		"-P", "session:" + sess,
 	}
-}
-
-// flushContextArgs builds `tpm2_flushcontext <sess>`, matching tpm.go.
-func flushContextArgs(tpm, sess string) []string {
-	return []string{"-T", tpm, sess}
 }

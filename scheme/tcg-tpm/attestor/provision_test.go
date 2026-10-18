@@ -74,34 +74,20 @@ func TestGetEKCertArgs(t *testing.T) {
 	assert.Equal(t, []string{"-T", "device:/dev/tpmrm0", "-o", "/w/ek.der"}, got)
 }
 
-func TestSessionArgsMatchActivateCredential(t *testing.T) {
-	// The AK's parent (EK) auth is the endorsement-hierarchy policy session, the
-	// same construction ActivateCredential uses.
-	assert.Equal(t,
-		[]string{"-T", "device:/dev/tpmrm0", "--policy-session", "-S", "/w/s.ctx"},
-		startAuthSessionArgs("device:/dev/tpmrm0", "/w/s.ctx"))
-	assert.Equal(t,
-		[]string{"-T", "device:/dev/tpmrm0", "-S", "/w/s.ctx", "-c", "e"},
-		policySecretEArgs("device:/dev/tpmrm0", "/w/s.ctx"))
-}
-
 func TestCreateAKArgs(t *testing.T) {
-	got := createAKArgs("device:/dev/tpmrm0", "0x81010001", "/w/ak.ctx", "ak.pub", "ak.name", "/w/s.ctx")
+	// No policy session: tpm2_createak satisfies the EK endorsement policy itself.
+	got := createAKArgs("device:/dev/tpmrm0", "0x81010001", "/w/ak.ctx", "ak.pub", "ak.name")
 	assert.Equal(t, []string{
 		"-T", "device:/dev/tpmrm0",
 		"-C", "0x81010001",
 		"-c", "/w/ak.ctx",
 		"-G", "ecc", "-g", "sha256", "-s", "ecdsa",
 		"-u", "ak.pub", "-f", "pem", "-n", "ak.name",
-		"-P", "session:/w/s.ctx",
 	}, got)
 	// The EK handle passed as the parent (-C) is the one evict persisted it at.
 	assert.Contains(t, got, "0x81010001")
-}
-
-func TestFlushContextArgs(t *testing.T) {
-	assert.Equal(t, []string{"-T", "device:/dev/tpmrm0", "/w/s.ctx"},
-		flushContextArgs("device:/dev/tpmrm0", "/w/s.ctx"))
+	// The endorsement auth must not be smuggled in as a session (rejected by 5.x).
+	assert.NotContains(t, got, "-P")
 }
 
 func TestDERToCertPEM(t *testing.T) {
