@@ -57,6 +57,11 @@ type collector struct {
 	// own, and the client's uploaded one). Empty disables transcript logging.
 	logDir string
 
+	// anchorReplace keys a node's AK anchor deterministically so a re-enrollment
+	// replaces the prior anchor rather than adding one. Requires a Veraison store
+	// configured to replace duplicates (force); off by default.
+	anchorReplace bool
+
 	// endorsements is the latest-EAR store that backs the services API; always
 	// set. servicesPool is the CA whose clients may read it; nil when the
 	// services listener is disabled.
@@ -341,7 +346,7 @@ func (c *collector) handleEnrollActivate(w http.ResponseWriter, r *http.Request,
 				"provisioning is enabled but the device reported no platform/class; the AK trust anchor cannot be keyed")
 			return
 		}
-		corimCBOR, err := buildAKAnchorCoRIM(pe.nodeID, pe.platform, pe.akPub)
+		corimCBOR, err := buildAKAnchorCoRIM(pe.nodeID, pe.platform, pe.akPub, c.anchorReplace)
 		if err != nil {
 			lg.Fail("provision-ak-anchor", err)
 			c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)

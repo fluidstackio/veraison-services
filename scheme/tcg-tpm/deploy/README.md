@@ -87,6 +87,25 @@ check. The collector verifies a device's uploaded log against the cert it issued
 that node before storing it. A failed enrollment still leaves a transcript (signed,
 on the server; unsigned, on the device) for the audit trail.
 
+## Replace-on-re-enroll (one AK anchor per node)
+
+Re-enrolling a device (or a TPM reset) provisions a new AK trust anchor. By default
+Veraison provisioning is append-only, so anchors accumulate for a node; the scheme
+tolerates that (it appraises against whichever AK verifies the quote), but the anchors
+pile up.
+
+With `--replace-anchor-on-reenroll` the collector keys each node's anchor
+deterministically (a stable, node-derived CoRIM tag ID), so a re-enrollment resubmits
+under the same ID and **replaces** the prior anchor -- one live anchor per node. This
+requires the Veraison store to replace duplicates instead of rejecting them, set with
+`store.force: true` in its config (both are enabled in this deployment). Proven here:
+re-enrolling the sim (fresh TPM, new AK) keeps the node at exactly one anchor, and
+attest stays `affirming`.
+
+Leave the flag off (the default) against a stock Veraison: the collector then uses
+random anchor IDs, which never collide, and the scheme's multi-anchor tolerance keeps
+attestation working.
+
 ## Production notes
 
 This is a POC: the lab CAs are generated locally, Veraison runs `auth: none`, and EK

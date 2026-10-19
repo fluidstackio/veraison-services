@@ -16,6 +16,11 @@ type Config struct {
 	DBMS     string `mapstructure:"dbms"`
 	DSN      string `mapstructure:"dsn"`
 	TraceSQL bool   `mapstructure:"trace-sql" config:"zerodefault"`
+	// Force makes a submitted manifest replace an existing one with the same tag
+	// (CoRIM) ID instead of being rejected as a duplicate. Off by default; a
+	// provisioner that wants replace-on-resubmit (e.g. re-enrolling a device's AK
+	// trust anchor under a stable, node-derived tag ID) enables it.
+	Force bool `mapstructure:"force" config:"zerodefault"`
 }
 
 func (o *Config) StoreConfig() *corimstore.Config {
@@ -30,6 +35,9 @@ func (o *Config) StoreConfig() *corimstore.Config {
 
 	if o.TraceSQL {
 		ret.WithOptions(corimstore.OptionTraceSQL)
+	}
+	if o.Force {
+		ret.WithOptions(corimstore.OptionForce)
 	}
 
 	return ret

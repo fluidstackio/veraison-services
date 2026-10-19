@@ -28,7 +28,7 @@ import (
 
 func TestBuildAKAnchorCoRIM(t *testing.T) {
 	ak, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	cbor, err := buildAKAnchorCoRIM("og-cm8100-0001", "opengear-cm8100/25.11.2", ak.Public())
+	cbor, err := buildAKAnchorCoRIM("og-cm8100-0001", "opengear-cm8100/25.11.2", ak.Public(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,11 +42,61 @@ func TestBuildAKAnchorCoRIM(t *testing.T) {
 		}
 	}
 	// node-id and class are both required.
-	if _, err := buildAKAnchorCoRIM("", "class", ak.Public()); err == nil {
+	if _, err := buildAKAnchorCoRIM("", "class", ak.Public(), false); err == nil {
 		t.Fatal("expected an error with no node-id")
 	}
-	if _, err := buildAKAnchorCoRIM("node", "", ak.Public()); err == nil {
+	if _, err := buildAKAnchorCoRIM("node", "", ak.Public(), false); err == nil {
 		t.Fatal("expected an error with no class")
+	}
+}
+
+// TestAKAnchorCoRIM_DeterministicPerNode is what makes replace-on-re-enroll work:
+// the same node yields the same CoRIM (tag) ID across builds, so a re-submit targets
+// the same manifest; different nodes get different IDs.
+func TestAKAnchorCoRIM_DeterministicPerNode(t *testing.T) {
+	if a, b := anchorCorimID("og-1"), anchorCorimID("og-1"); a != b {
+		t.Fatalf("CoRIM ID not stable for a node: %s != %s", a, b)
+	}
+	if anchorCorimID("og-1") == anchorCorimID("og-2") {
+		t.Fatal("different nodes share a CoRIM ID")
+	}
+	// The CoRIM ID and the CoMID tag ID must not coincide for the same node.
+	if anchorCorimID("og-1") == anchorTagID("og-1") {
+		t.Fatal("CoRIM ID and CoMID tag ID coincide")
+	}
+	// replace=true: two builds for one node/AK are byte-identical (resubmit hits the
+	// same manifest); a different node differs.
+	ak, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	a, err := buildAKAnchorCoRIM("og-dup", "cls", ak.Public(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := buildAKAnchorCoRIM("og-dup", "cls", ak.Public(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(a, b) {
+		t.Fatal("replace=true: CoRIM for the same node/AK is not reproducible")
+	}
+	c, err := buildAKAnchorCoRIM("og-other", "cls", ak.Public(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(a, c) {
+		t.Fatal("replace=true: CoRIMs for different nodes are identical")
+	}
+
+	// replace=false (default): IDs are random, so two builds differ even for one node.
+	d, err := buildAKAnchorCoRIM("og-dup", "cls", ak.Public(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := buildAKAnchorCoRIM("og-dup", "cls", ak.Public(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(d, e) {
+		t.Fatal("replace=false: expected random IDs to differ between builds")
 	}
 }
 

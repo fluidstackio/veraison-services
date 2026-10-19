@@ -143,6 +143,7 @@ func run() error {
 		endorsements:  endorsements,
 		servicesPool:  servicesPool,
 		logDir:        f.enrollLogDir,
+		anchorReplace: f.anchorReplace,
 	}
 	c.verifier = admission.NewVerifier(reg, func(d admission.Detection) {
 		log.Printf("DETECTION %s", d.Error())

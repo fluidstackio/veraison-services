@@ -32,11 +32,38 @@ const (
 	provSubmitPath = "/endorsement-provisioning/v1/submit"
 )
 
+// Fixed namespaces for the deterministic (UUIDv5) AK-anchor identifiers, so that
+// re-enrolling a node resubmits under the same CoRIM and CoMID tag IDs. The two
+// namespaces are distinct so the CoRIM ID and the CoMID tag ID never coincide.
+var (
+	anchorCorimNS = uuid.MustParse("6f2d9c1e-3b4a-5d6e-8f90-a1b2c3d4e5f6")
+	anchorTagNS   = uuid.MustParse("7a3e0d2f-4c5b-6e7f-9001-b2c3d4e5f607")
+)
+
+// anchorCorimID is the CoRIM (manifest) ID for a node's AK anchor: stable in the
+// node-id, so a re-submit targets the same manifest.
+func anchorCorimID(nodeID string) string {
+	return uuid.NewSHA1(anchorCorimNS, []byte(nodeID)).String()
+}
+
+// anchorTagID is the CoMID tag identity for a node's AK anchor, likewise stable.
+func anchorTagID(nodeID string) string {
+	return uuid.NewSHA1(anchorTagNS, []byte(nodeID)).String()
+}
+
 // buildAKAnchorCoRIM builds an unsigned CoRIM carrying one AK trust-anchor CoMID,
 // keyed by the device instance (node-id) and the platform class and carrying the
 // device's AK public key. This is the enrollment half of provisioning; golden PCR
 // reference values are provisioned separately, per firmware release.
-func buildAKAnchorCoRIM(nodeID, class string, akPub crypto.PublicKey) ([]byte, error) {
+//
+// When replace is true the CoRIM and CoMID tag IDs are derived deterministically from
+// the node-id, so a re-enrollment resubmits under the same IDs and -- against a store
+// configured to replace duplicates (force) -- supersedes the device's prior anchor
+// instead of adding another. When false the IDs are random, the upstream-safe default
+// that works against any store (a re-enroll simply adds an anchor; the scheme tolerates
+// several). The caller must only set replace against a force-enabled store, or a
+// re-submit is rejected as a duplicate.
+func buildAKAnchorCoRIM(nodeID, class string, akPub crypto.PublicKey, replace bool) ([]byte, error) {
 	if nodeID == "" || class == "" {
 		return nil, fmt.Errorf("node-id and class are required to provision an AK anchor")
 	}
@@ -55,9 +82,14 @@ func buildAKAnchorCoRIM(nodeID, class string, akPub crypto.PublicKey) ([]byte, e
 		return nil, fmt.Errorf("building instance from node-id: %w", err)
 	}
 
+	corimID, tagID := uuid.NewString(), uuid.NewString()
+	if replace {
+		corimID, tagID = anchorCorimID(nodeID), anchorTagID(nodeID)
+	}
+
 	regID := "https://fluidstack.io"
 	c := comid.NewComid().
-		SetTagIdentity(uuid.NewString(), 0).
+		SetTagIdentity(tagID, 0).
 		AddEntity("Fluidstack", &regID, comid.RoleTagCreator, comid.RoleCreator, comid.RoleMaintainer)
 	c.AddAttestVerifKey(&comid.KeyTriple{
 		Environment: comid.Environment{
@@ -70,8 +102,13 @@ func buildAKAnchorCoRIM(nodeID, class string, akPub crypto.PublicKey) ([]byte, e
 		return nil, fmt.Errorf("AK CoMID is invalid: %w", err)
 	}
 
+	// The CoRIM (tag) ID is deterministic in the node-id, so re-enrollment resubmits
+	// under the same ID. With the store's replace-on-duplicate enabled, that replaces
+	// the device's prior AK anchor instead of adding a second one -- one live anchor
+	// per node. (If the store does not replace, a re-submit is rejected rather than
+	// silently accumulating; the scheme also tolerates multiple anchors as a backstop.)
 	uc := corim.NewUnsignedCorim().
-		SetID(uuid.NewString()).
+		SetID(corimID).
 		SetProfile(provProfile).
 		AddComid(c)
 	if uc == nil {

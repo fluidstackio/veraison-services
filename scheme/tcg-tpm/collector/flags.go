@@ -20,10 +20,11 @@ type flags struct {
 	bootstrapCACert  string
 	stCACert         string
 
-	pinFile      string
-	ekAllowlist  string
-	eventsFile   string
-	enrollLogDir string
+	pinFile       string
+	ekAllowlist   string
+	eventsFile    string
+	enrollLogDir  string
+	anchorReplace bool
 
 	servicesListen  string
 	servicesCACert  string
@@ -54,6 +55,7 @@ func parseFlags() *flags {
 	flag.StringVar(&f.ekAllowlist, "ek-allowlist", "", "optional file of endorsed EK sha-256 fingerprints, one per line (the ODM/foundry inventory); omit to disable (lab)")
 	flag.StringVar(&f.eventsFile, "events-file", "", "optional JSONL interaction log for the dashboard; omit to keep events in memory only")
 	flag.StringVar(&f.enrollLogDir, "enroll-log-dir", "", "optional directory for signed per-enrollment transcripts (the collector's own, and devices' uploaded ones); omit to disable")
+	flag.BoolVar(&f.anchorReplace, "replace-anchor-on-reenroll", false, "key each device's AK anchor deterministically so a re-enrollment replaces its prior anchor (one live anchor per node); REQUIRES the Veraison store configured to replace duplicates (store force)")
 	flag.StringVar(&f.servicesListen, "services-listen", "", "optional address for the services-facing endorsement API (its own listener/port); omit to disable")
 	flag.StringVar(&f.servicesCACert, "services-ca-cert", "", "CA PEM whose clients may read the services API (required with --services-listen)")
 	flag.StringVar(&f.endorsementFile, "endorsement-file", "", "optional JSON file to persist the latest-EAR store across restarts; omit to keep it in memory only")

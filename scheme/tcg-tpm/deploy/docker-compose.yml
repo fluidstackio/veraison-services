@@ -31,6 +31,9 @@ services:
       # own (<node>-server.json) and each device's uploaded, verified one
       # (<node>-client.json).
       - --enroll-log-dir=/registry/enroll-logs
+      # Replace a device's AK anchor on re-enrollment (one live anchor per node).
+      # Requires the Veraison store's force option (set in config.yaml.template).
+      - --replace-anchor-on-reenroll
       - --veraison-url=https://verification-service:8443
       - --provision-url=https://provisioning-service:9443
       - --veraison-ca=/pki/veraison-rootCA.crt
