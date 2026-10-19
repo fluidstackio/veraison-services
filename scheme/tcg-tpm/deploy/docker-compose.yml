@@ -78,6 +78,31 @@ services:
         aliases: [baseline.lab]
       veraison-net:
 
+  # Device simulator: a software TPM standing in for an Opengear CM8100, built from
+  # source with the attestor baked in. Opt-in (profile: sim) so it does not start
+  # with the core services. It mounts its own PKI (st-ca + a bootstrap credential,
+  # from ./gen-sim-pki.sh) and runs provision -> enroll -> (idle) on the tcg network,
+  # resolving collector.lab / baseline.lab by alias.
+  #
+  #   SERVER_PIN=<server SPKI pin> docker compose --profile sim up -d --build sim
+  #   docker compose exec sim fs-tpm-attestor attest --collector https://collector.lab:9443 ...
+  sim:
+    build:
+      context: ../../../
+      dockerfile: scheme/tcg-tpm/sim/Dockerfile
+    image: fluidstack/fs-tpm-sim:local
+    profiles: [sim]
+    environment:
+      # Left unset here so other compose commands don't require it; run-sim.sh fails
+      # clearly at startup if the sim is brought up without a pin.
+      SERVER_PIN: "${SERVER_PIN:-}"
+      NODE: "og-cm8100-sim-0001"
+      KEEP_ALIVE: "1"
+    volumes:
+      - ./pki/sim:/pki:ro
+    networks:
+      tcg:
+
 volumes:
   # The shared pin registry (and the baseline's TOFU record). The collector owns the
   # registry; the baseline reads it.

@@ -1,0 +1,6 @@
+--tpm-manufacturer IBM
+--tpm-model swtpm-libtpms
+--tpm-version 2
+--platform-manufacturer Fluidstack
+--platform-model CM8100-sim
+--platform-version 1

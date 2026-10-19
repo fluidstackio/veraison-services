@@ -39,6 +39,9 @@ else
     echo "         deployment first, or drop its rootCA at $PKI/veraison-rootCA.crt." >&2
 fi
 
+echo "==> deriving the device sim PKI (./pki/sim)"
+"$HERE/gen-sim-pki.sh"
+
 echo
 echo "PKI written to $PKI"
 echo "Devices dial the services with --server-pin set to the server SPKI printed above."
