@@ -30,6 +30,10 @@ const (
 	PathAttestEvidence = "/v1/attest/evidence"
 	// PathAttestRenew re-signs a per-device cert from a new CSR, no EK needed.
 	PathAttestRenew = "/v1/attest/renew"
+	// PathEnrollLog uploads the device's signed enrollment transcript once
+	// enrollment completes. "For now" the collector is the upload target; the
+	// device may be pointed at any location instead.
+	PathEnrollLog = "/v1/enroll/log"
 )
 
 // QueryAttestID is the query parameter naming the challenge an evidence POST
@@ -79,6 +83,20 @@ type EnrollActivateRequest struct {
 	RecoveredSecretB64 string `json:"recovered_secret_b64"`
 	// CSRPEM is the device-generated CSR; the collector signs it and sets the SANs.
 	CSRPEM string `json:"csr_pem"`
+}
+
+// EnrollLogUpload is the body of POST /v1/enroll/log: the device's signed
+// enrollment transcript (an enrolllog.Sealed, verbatim). The collector verifies the
+// signature against the issued client cert the device embeds and stores it.
+type EnrollLogUpload struct {
+	// SealedJSON is the marshalled enrolllog.Sealed object.
+	SealedJSON json.RawMessage `json:"sealed"`
+}
+
+// EnrollLogResponse acknowledges a stored enrollment log.
+type EnrollLogResponse struct {
+	Stored bool   `json:"stored"`
+	Hash   string `json:"hash,omitempty"`
 }
 
 // RenewRequest is the body of POST /v1/attest/renew.

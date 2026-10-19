@@ -101,6 +101,13 @@ func run() error {
 	}
 	defer rec.Close()
 
+	if err := ensureLogDir(f.enrollLogDir); err != nil {
+		return fmt.Errorf("enroll-log dir: %w", err)
+	}
+	if f.enrollLogDir == "" {
+		log.Printf("WARNING: --enroll-log-dir not set; signed enrollment transcripts are DISABLED")
+	}
+
 	endorsements, err := newEndorsementStore(f.endorsementFile)
 	if err != nil {
 		return err
@@ -135,6 +142,7 @@ func run() error {
 		events:        rec,
 		endorsements:  endorsements,
 		servicesPool:  servicesPool,
+		logDir:        f.enrollLogDir,
 	}
 	c.verifier = admission.NewVerifier(reg, func(d admission.Detection) {
 		log.Printf("DETECTION %s", d.Error())

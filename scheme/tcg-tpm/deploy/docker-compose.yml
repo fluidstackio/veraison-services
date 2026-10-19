@@ -27,6 +27,10 @@ services:
       - --bootstrap-ca-cert=/pki/bootstrap-ca.crt
       - --st-ca-cert=/pki/st-ca.crt
       - --pin-file=/registry/pins.json
+      # Signed per-enrollment transcripts land on the shared volume: the collector's
+      # own (<node>-server.json) and each device's uploaded, verified one
+      # (<node>-client.json).
+      - --enroll-log-dir=/registry/enroll-logs
       - --veraison-url=https://verification-service:8443
       - --provision-url=https://provisioning-service:9443
       - --veraison-ca=/pki/veraison-rootCA.crt

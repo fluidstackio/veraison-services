@@ -22,6 +22,7 @@ import (
 	"github.com/veraison/services/scheme/tcg-tpm/admission"
 	"github.com/veraison/services/scheme/tcg-tpm/bundle"
 	"github.com/veraison/services/scheme/tcg-tpm/credactivation"
+	"github.com/veraison/services/scheme/tcg-tpm/enrolllog"
 	"github.com/veraison/services/scheme/tcg-tpm/events"
 	"github.com/veraison/services/scheme/tcg-tpm/wire"
 )
@@ -52,6 +53,10 @@ type collector struct {
 	provision *provClient // nil = provisioning at enrollment disabled
 	events    *events.Recorder
 
+	// logDir is where signed per-enrollment transcripts are written (the server's
+	// own, and the client's uploaded one). Empty disables transcript logging.
+	logDir string
+
 	// endorsements is the latest-EAR store that backs the services API; always
 	// set. servicesPool is the CA whose clients may read it; nil when the
 	// services listener is disabled.
@@ -72,7 +77,11 @@ type pendingEnroll struct {
 	challenge *credactivation.Challenge
 	bindFP    string // sha-256 of the enroll-channel client cert
 	expires   time.Time
+	log       *enrolllog.Log // the server-side transcript spanning ek -> activate
 }
+
+// serverAgent labels the collector in the transcripts it signs.
+const serverAgent = "fs-tpm-collector/0.1.0"
 
 // pendingAttest is an open verifier session awaiting the device's evidence.
 type pendingAttest struct {
@@ -86,6 +95,7 @@ func (c *collector) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+wire.PathEnrollEK, c.enrollOnly(c.handleEnrollEK))
 	mux.HandleFunc("POST "+wire.PathEnrollActivate, c.enrollOnly(c.handleEnrollActivate))
+	mux.HandleFunc("POST "+wire.PathEnrollLog, c.enrollOnly(c.handleEnrollLog))
 	mux.HandleFunc("GET "+wire.PathAttestChallenge, c.attestOnly(c.handleAttestChallenge))
 	mux.HandleFunc("POST "+wire.PathAttestEvidence, c.attestOnly(c.handleAttestEvidence))
 	mux.HandleFunc("POST "+wire.PathAttestRenew, c.attestOnly(c.handleAttestRenew))
@@ -137,21 +147,31 @@ func (c *collector) attestOnly(h authedHandler) http.HandlerFunc {
 
 // handleEnrollEK: validate the EK, build a credential-activation challenge.
 func (c *collector) handleEnrollEK(w http.ResponseWriter, r *http.Request, leaf *x509.Certificate) {
+	lg := enrolllog.New(enrolllog.RoleServer, serverAgent)
+
 	nodeID, err := admission.NodeIDFromCert(leaf)
 	if err != nil {
+		lg.Fail("authorize-bootstrap", err)
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
 		writeDetectionErr(w, http.StatusForbidden,
 			c.verifier.Reject(admission.DetectBootstrapCertInvalid, "", "bootstrap cert has no node-id: %v", err))
 		return
 	}
+	lg.Identify(nodeID, "", "")
+	lg.OK("authorize-bootstrap", "bootstrap client cert accepted on the enroll route")
 
 	var req wire.EnrollEKRequest
 	if err := readJSON(r, &req); err != nil {
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, lg.Fail("read-request", err).Error())
 		writeErr(w, http.StatusBadRequest, nil, err.Error())
 		return
 	}
+	lg.Identify("", req.Platform, "")
 
 	ekCert, err := parseCertPEM(req.EKCertPEM)
 	if err != nil {
+		lg.Fail("parse-ek-cert", err)
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
 		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("ek_cert_pem: %v", err))
 		return
 	}
@@ -162,39 +182,55 @@ func (c *collector) handleEnrollEK(w http.ResponseWriter, r *http.Request, leaf 
 		Roots:     c.stCAPool,
 		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
 	}); err != nil {
+		lg.Fail("verify-ek-chain", err)
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
 		writeDetectionErr(w, http.StatusForbidden,
 			c.verifier.Reject(admission.DetectEKChainInvalid, nodeID, "EK cert does not chain to the ST TPM CA: %v", err))
 		return
 	}
+	lg.OK("verify-ek-chain", "EK cert chains to the ST TPM CA")
 	ekPub := ekCert.PublicKey
 
 	if c.ekAllowlist != nil {
 		ekSHA, err := admission.EKSHA256(ekPub)
 		if err != nil {
+			lg.Fail("check-ek-endorsement", err)
+			c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
 			writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("EK public key: %v", err))
 			return
 		}
 		if !c.ekAllowlist[ekSHA] {
+			lg.Fail("check-ek-endorsement", fmt.Errorf("EK %s not in inventory", ekSHA))
+			c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
 			writeDetectionErr(w, http.StatusForbidden,
 				c.verifier.Reject(admission.DetectEKNotEndorsed, nodeID,
 					"EK %s is not in the expected inventory for this device", ekSHA))
 			return
 		}
+		lg.OK("check-ek-endorsement", "EK is in the endorsed inventory")
+	} else {
+		lg.OK("check-ek-endorsement", "skipped (endorsement checking disabled)")
 	}
 
 	akPub, err := parsePubPEM(req.AKPubPEM)
 	if err != nil {
+		lg.Fail("parse-ak", err)
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
 		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("ak_pub_pem: %v", err))
 		return
 	}
 	akName, err := base64.StdEncoding.DecodeString(req.AKNameB64)
 	if err != nil {
+		lg.Fail("parse-ak", err)
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
 		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("ak_name_b64: %v", err))
 		return
 	}
 
 	ch, err := credactivation.Make(ekPub, akName, 0)
 	if err != nil {
+		lg.Fail("build-credential-challenge", err)
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
 		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("credential activation: %v", err))
 		return
 	}
@@ -204,6 +240,8 @@ func (c *collector) handleEnrollEK(w http.ResponseWriter, r *http.Request, leaf 
 		writeErr(w, http.StatusInternalServerError, nil, err.Error())
 		return
 	}
+	lg.Identify("", "", id)
+	lg.OK("build-credential-challenge", "issued credential-activation challenge")
 	c.pending.Store(id, &pendingEnroll{
 		nodeID:    nodeID,
 		platform:  req.Platform,
@@ -212,6 +250,7 @@ func (c *collector) handleEnrollEK(w http.ResponseWriter, r *http.Request, leaf 
 		challenge: ch,
 		bindFP:    admission.CertSHA256(leaf),
 		expires:   time.Now().Add(c.enrollTTL),
+		log:       lg,
 	})
 
 	writeJSON(w, http.StatusOK, wire.EnrollEKResponse{
@@ -236,37 +275,57 @@ func (c *collector) handleEnrollActivate(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	pe := v.(*pendingEnroll)
+	lg := pe.log
+	if lg == nil { // defensive: a pending without a log (should not happen)
+		lg = enrolllog.New(enrolllog.RoleServer, serverAgent)
+		lg.Identify(pe.nodeID, pe.platform, req.EnrollID)
+	}
 	if time.Now().After(pe.expires) {
+		lg.Fail("activate-session", fmt.Errorf("enroll_id expired"))
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
 		writeErr(w, http.StatusForbidden, nil, "enroll_id has expired")
 		return
 	}
 	if pe.bindFP != admission.CertSHA256(leaf) {
+		lg.Fail("activate-session", fmt.Errorf("enroll_id used on a different connection"))
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
 		writeErr(w, http.StatusForbidden, nil, "enroll_id was issued on a different connection")
 		return
 	}
+	lg.OK("activate-session", "activate arrived on the enroll channel the challenge was issued on")
 
 	recovered, err := base64.StdEncoding.DecodeString(req.RecoveredSecretB64)
 	if err != nil {
+		lg.Fail("verify-recovered-secret", err)
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
 		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("recovered_secret_b64: %v", err))
 		return
 	}
 	if !pe.challenge.Verify(recovered) {
+		lg.Fail("verify-recovered-secret", fmt.Errorf("secret does not match challenge"))
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
 		writeDetectionErr(w, http.StatusForbidden,
 			c.verifier.Reject(admission.DetectCredentialActivationFailed, pe.nodeID,
 				"recovered secret does not match the challenge: AK is not on this EK"))
 		return
 	}
+	lg.OK("verify-recovered-secret", "recovered secret matches the challenge (AK is on the EK)")
 
 	// Cross-check the bootstrap identity against the node we are binding the EK to.
 	if nodeNow, err := admission.NodeIDFromCert(leaf); err != nil || nodeNow != pe.nodeID {
+		lg.Fail("verify-node-id", fmt.Errorf("bootstrap node-id %q != enrolling node %q", nodeNow, pe.nodeID))
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
 		writeDetectionErr(w, http.StatusForbidden,
 			c.verifier.Reject(admission.DetectNodeIDClaimMismatch, pe.nodeID,
 				"bootstrap node-id %q does not match the enrolling node %q", nodeNow, pe.nodeID))
 		return
 	}
+	lg.OK("verify-node-id", "bootstrap node-id matches the enrolling node")
 
 	csr, err := parseCSRPEM(req.CSRPEM)
 	if err != nil {
+		lg.Fail("parse-csr", err)
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
 		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("csr_pem: %v", err))
 		return
 	}
@@ -276,20 +335,29 @@ func (c *collector) handleEnrollActivate(w http.ResponseWriter, r *http.Request,
 	// no cert.
 	if c.provision != nil {
 		if pe.platform == "" {
+			lg.Fail("provision-ak-anchor", fmt.Errorf("no platform/class reported"))
+			c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
 			writeErr(w, http.StatusBadRequest, nil,
 				"provisioning is enabled but the device reported no platform/class; the AK trust anchor cannot be keyed")
 			return
 		}
 		corimCBOR, err := buildAKAnchorCoRIM(pe.nodeID, pe.platform, pe.akPub)
 		if err != nil {
+			lg.Fail("provision-ak-anchor", err)
+			c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
 			writeErr(w, http.StatusInternalServerError, nil, fmt.Sprintf("building AK anchor: %v", err))
 			return
 		}
 		if err := c.provision.submit(corimCBOR); err != nil {
+			lg.Fail("provision-ak-anchor", err)
+			c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
 			writeErr(w, http.StatusBadGateway, nil, fmt.Sprintf("provisioning AK anchor to Veraison: %v", err))
 			return
 		}
 		log.Printf("provisioned AK anchor for %s (class %s)", pe.nodeID, pe.platform)
+		lg.OK("provision-ak-anchor", "AK trust anchor provisioned to Veraison")
+	} else {
+		lg.OK("provision-ak-anchor", "skipped (provisioning disabled)")
 	}
 
 	ic, err := admission.SignClientCSR(admission.CSRIssueParams{
@@ -303,14 +371,21 @@ func (c *collector) handleEnrollActivate(w http.ResponseWriter, r *http.Request,
 		Validity: c.certValidity,
 	})
 	if err != nil {
+		lg.Fail("sign-client-cert", err)
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
 		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("signing client cert: %v", err))
 		return
 	}
+	lg.OK("sign-client-cert", "issued the per-device client certificate")
 
 	if err := c.pin(ic.Entry); err != nil {
+		lg.Fail("pin-device", err)
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
 		writeErr(w, http.StatusInternalServerError, nil, err.Error())
 		return
 	}
+	lg.OK("pin-device", "device credential recorded in the pin registry")
+	c.finishServerLog(lg, enrolllog.OutcomeEnrolled, pe.nodeID)
 	log.Printf("enrolled %s (ek %s)", pe.nodeID, ic.Entry.EKSHA256)
 	c.record(events.Event{
 		NodeID: pe.nodeID, Phase: events.PhaseEnroll, Action: events.ActionEnrollActivate,

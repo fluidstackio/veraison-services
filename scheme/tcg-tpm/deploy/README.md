@@ -67,6 +67,26 @@ fs-tpm-attestor attest   --collector https://collector.lab:9443 --server-pin $PI
 A second baseline of the same class is refused unless the baseline is run with
 `--force` (a firmware update is deliberate).
 
+## Signed enrollment transcripts
+
+Each side records every enrollment step and its result, then hashes and signs the
+transcript when enrollment completes:
+
+- the **device** signs its transcript with the per-device key it just enrolled and
+  carries the issued cert, then writes it to `--enroll-log` (default
+  `enroll-log.json`) and uploads it to `--log-upload-url` -- by default the
+  collector's `/v1/enroll/log` (use `none` to skip, or point it anywhere else);
+- the **collector** signs its own transcript with the enrollment CA key and, if
+  `--enroll-log-dir` is set, writes both its own and the device's uploaded,
+  verified transcript there. In this compose that is `/registry/enroll-logs` on the
+  shared volume, as `<node>-server.json` and `<node>-client.json`.
+
+The commitment is sha-256 over the transcript's canonical form and the signature is
+over that hash, so a verifier needs only the public key; any edited step fails the
+check. The collector verifies a device's uploaded log against the cert it issued for
+that node before storing it. A failed enrollment still leaves a transcript (signed,
+on the server; unsigned, on the device) for the audit trail.
+
 ## Production notes
 
 This is a POC: the lab CAs are generated locally, Veraison runs `auth: none`, and EK

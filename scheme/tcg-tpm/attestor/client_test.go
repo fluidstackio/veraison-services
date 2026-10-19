@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/veraison/services/scheme/tcg-tpm/bundle"
+	"github.com/veraison/services/scheme/tcg-tpm/enrolllog"
 	"github.com/veraison/services/scheme/tcg-tpm/wire"
 )
 
@@ -73,7 +74,7 @@ func TestEnrollFlow(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	keyPEM, certPEM, err := enrollFlow(ag, ts.Client(), ts.URL, "opengear-cm8100/25.11.2")
+	keyPEM, certPEM, err := enrollFlow(ag, ts.Client(), ts.URL, "opengear-cm8100/25.11.2", enrolllog.New(enrolllog.RoleClient, "test"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +180,7 @@ func TestFlow_SurfacesDetection(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	_, _, err := enrollFlow(ag, ts.Client(), ts.URL, "")
+	_, _, err := enrollFlow(ag, ts.Client(), ts.URL, "", enrolllog.New(enrolllog.RoleClient, "test"))
 	if err == nil {
 		t.Fatal("expected an error")
 	}

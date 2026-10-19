@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/veraison/services/scheme/tcg-tpm/bundle"
+	"github.com/veraison/services/scheme/tcg-tpm/enrolllog"
 	"github.com/veraison/services/scheme/tcg-tpm/wire"
 )
 
@@ -40,6 +41,8 @@ func runEnroll(args []string) error {
 	platform := fs.String("platform", "", "device platform / firmware class, e.g. opengear-cm8100/25.11.2 (optional)")
 	outKey := fs.String("out-key", "client.key", "where to write the issued client private key")
 	outCert := fs.String("out-cert", "client.crt", "where to write the issued client certificate")
+	enrollLog := fs.String("enroll-log", "enroll-log.json", "where to write the signed enrollment transcript")
+	logUploadURL := fs.String("log-upload-url", "", "where to upload the signed enrollment transcript (default: the collector); \"none\" to skip")
 	_ = fs.Parse(args)
 
 	if *bootstrapCert == "" || *bootstrapKey == "" || *ekCert == "" {
@@ -54,14 +57,75 @@ func runEnroll(args []string) error {
 	}
 	ag := newExecAgent(cc.quoteCfg(), *ekCtx, *ekCert)
 
-	keyPEM, certPEM, err := enrollFlow(ag, httpc, cc.collector, *platform)
+	// One transcript spans the whole enrollment. It is sealed and signed with the
+	// per-device key on success, or written unsigned for the audit trail on failure.
+	lg := enrolllog.New(enrolllog.RoleClient, Version)
+	lg.Identify("", *platform, "")
+
+	keyPEM, certPEM, err := enrollFlow(ag, httpc, cc.collector, *platform, lg)
 	if err != nil {
+		if werr := enrolllog.WriteUnsigned(*enrollLog, lg.Finalize(enrolllog.OutcomeFailed)); werr != nil {
+			fmt.Fprintf(os.Stderr, "warning: writing enrollment log: %v\n", werr)
+		}
 		return err
 	}
 	if err := writeFiles(*outKey, keyPEM, *outCert, certPEM); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "enrolled; wrote %s and %s\n", *outCert, *outKey)
+
+	// Seal the transcript with the key the device just enrolled, carrying the issued
+	// cert so the collector can verify it. Then persist and upload it.
+	if err := sealAndShipEnrollLog(lg, keyPEM, certPEM, *enrollLog, uploadTarget(*logUploadURL, cc.collector), httpc); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: enrollment succeeded but logging failed: %v\n", err)
+	}
+	return nil
+}
+
+// uploadTarget resolves where the signed transcript is sent: an explicit URL, the
+// literal "none" to skip, or (default) the collector's log endpoint.
+func uploadTarget(flagVal, collector string) string {
+	switch flagVal {
+	case "none":
+		return ""
+	case "":
+		return collector + wire.PathEnrollLog
+	default:
+		return flagVal
+	}
+}
+
+// sealAndShipEnrollLog signs the finished transcript with the enrolled key, writes
+// it to logPath, and (if uploadURL is non-empty) uploads it over httpc.
+func sealAndShipEnrollLog(lg *enrolllog.Log, keyPEM, certPEM []byte, logPath, uploadURL string, httpc *http.Client) error {
+	key, err := parseECPrivateKeyPEM(keyPEM)
+	if err != nil {
+		return fmt.Errorf("parsing enrolled key to sign log: %w", err)
+	}
+	nodeID, _ := nodeIDFromCertPEM(certPEM) // best-effort identity for the record
+	lg.Identify(nodeID, "", "")
+
+	sealed, err := enrolllog.Seal(lg.Finalize(enrolllog.OutcomeEnrolled), key, certPEM, "device-client-key")
+	if err != nil {
+		return fmt.Errorf("sealing log: %w", err)
+	}
+	if err := enrolllog.WriteSealed(logPath, sealed); err != nil {
+		return fmt.Errorf("writing log: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "enrollment log sealed (%s) -> %s\n", sealed.Hash[:16], logPath)
+
+	if uploadURL == "" {
+		return nil
+	}
+	sealedJSON, err := json.Marshal(sealed)
+	if err != nil {
+		return fmt.Errorf("marshalling sealed log: %w", err)
+	}
+	var resp wire.EnrollLogResponse
+	if err := postJSON(httpc, uploadURL, wire.EnrollLogUpload{SealedJSON: sealedJSON}, &resp); err != nil {
+		return fmt.Errorf("uploading log to %s: %w", uploadURL, err)
+	}
+	fmt.Fprintf(os.Stderr, "enrollment log uploaded to %s (stored=%v)\n", uploadURL, resp.Stored)
 	return nil
 }
 
@@ -136,16 +200,19 @@ func runRenew(args []string) error {
 // --- flows (pure; testable against a fake agent and a stand-in collector) ---
 
 // enrollFlow runs the enrollment handshake and returns the device's new client key
-// and the issued certificate.
-func enrollFlow(ag tpmAgent, httpc *http.Client, base, platform string) (keyPEM, certPEM []byte, err error) {
+// and the issued certificate. It records every step and its result into lg.
+func enrollFlow(ag tpmAgent, httpc *http.Client, base, platform string, lg *enrolllog.Log) (keyPEM, certPEM []byte, err error) {
 	ekPEM, err := ag.EKCertPEM()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, lg.Fail("read-ek-cert", err)
 	}
+	lg.OK("read-ek-cert", "EK certificate read from the TPM")
+
 	akPubPEM, akName, err := ag.AK()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, lg.Fail("read-ak", err)
 	}
+	lg.OK("read-ak", "AK public key and name read from the TPM")
 
 	var ekResp wire.EnrollEKResponse
 	if err := postJSON(httpc, base+wire.PathEnrollEK, wire.EnrollEKRequest{
@@ -154,26 +221,30 @@ func enrollFlow(ag tpmAgent, httpc *http.Client, base, platform string) (keyPEM,
 		AKNameB64: base64.StdEncoding.EncodeToString(akName),
 		Platform:  platform,
 	}, &ekResp); err != nil {
-		return nil, nil, fmt.Errorf("enroll/ek: %w", err)
+		return nil, nil, lg.Fail("enroll/ek", fmt.Errorf("enroll/ek: %w", err))
 	}
+	lg.Identify("", "", ekResp.EnrollID)
+	lg.OK("enroll/ek", "collector returned a credential-activation challenge")
 
 	credBlob, err := base64.StdEncoding.DecodeString(ekResp.CredBlobB64)
 	if err != nil {
-		return nil, nil, fmt.Errorf("decoding cred blob: %w", err)
+		return nil, nil, lg.Fail("decode-challenge", fmt.Errorf("decoding cred blob: %w", err))
 	}
 	secretBlob, err := base64.StdEncoding.DecodeString(ekResp.SecretBlobB64)
 	if err != nil {
-		return nil, nil, fmt.Errorf("decoding secret blob: %w", err)
+		return nil, nil, lg.Fail("decode-challenge", fmt.Errorf("decoding secret blob: %w", err))
 	}
 	recovered, err := ag.ActivateCredential(credBlob, secretBlob)
 	if err != nil {
-		return nil, nil, fmt.Errorf("credential activation: %w", err)
+		return nil, nil, lg.Fail("activate-credential", fmt.Errorf("credential activation: %w", err))
 	}
+	lg.OK("activate-credential", "TPM recovered the challenge secret (AK is on this EK)")
 
 	keyPEM, csrPEM, err := genKeyCSR()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, lg.Fail("generate-key-csr", err)
 	}
+	lg.OK("generate-key-csr", "generated the per-device key and CSR")
 
 	var certResp wire.CertResponse
 	if err := postJSON(httpc, base+wire.PathEnrollActivate, wire.EnrollActivateRequest{
@@ -181,8 +252,9 @@ func enrollFlow(ag tpmAgent, httpc *http.Client, base, platform string) (keyPEM,
 		RecoveredSecretB64: base64.StdEncoding.EncodeToString(recovered),
 		CSRPEM:             csrPEM,
 	}, &certResp); err != nil {
-		return nil, nil, fmt.Errorf("enroll/activate: %w", err)
+		return nil, nil, lg.Fail("enroll/activate", fmt.Errorf("enroll/activate: %w", err))
 	}
+	lg.OK("enroll/activate", "collector issued the per-device client certificate")
 	return keyPEM, []byte(certResp.ClientCertPEM), nil
 }
 
@@ -306,6 +378,44 @@ func genKeyCSR() (keyPEM []byte, csrPEM string, err error) {
 	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
 	csrPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))
 	return keyPEM, csrPEM, nil
+}
+
+// parseECPrivateKeyPEM parses the per-device key (PKCS#8 as genKeyCSR writes it, or
+// SEC1) back into an ECDSA signer, to sign the enrollment transcript.
+func parseECPrivateKeyPEM(keyPEM []byte) (*ecdsa.PrivateKey, error) {
+	block, _ := pem.Decode(keyPEM)
+	if block == nil {
+		return nil, fmt.Errorf("no PEM private key found")
+	}
+	if k, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+		ec, ok := k.(*ecdsa.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("key is %T, not ECDSA", k)
+		}
+		return ec, nil
+	}
+	return x509.ParseECPrivateKey(block.Bytes)
+}
+
+// nodeIDFromCertPEM extracts the device node-id from the issued client cert's
+// urn:fluidstack:tpm:node-id SAN. Kept inline so the attestor needs no server-side
+// package.
+func nodeIDFromCertPEM(certPEM []byte) (string, error) {
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return "", fmt.Errorf("no PEM certificate found")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return "", err
+	}
+	const prefix = "urn:fluidstack:tpm:node-id:"
+	for _, u := range cert.URIs {
+		if s := u.String(); strings.HasPrefix(s, prefix) {
+			return strings.TrimPrefix(s, prefix), nil
+		}
+	}
+	return "", fmt.Errorf("certificate carries no node-id SAN")
 }
 
 // --- TLS dialer ---
