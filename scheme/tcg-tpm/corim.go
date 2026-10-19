@@ -102,6 +102,30 @@ func extractAKKey(keys []*comid.CryptoKey) (*ecdsa.PublicKey, error) {
 	return ec, nil
 }
 
+// verifyAgainstAnyAnchor checks the quote signature against each provisioned AK and
+// returns nil as soon as one verifies. It fails closed, reporting the last reason, if
+// none do -- so a node with several anchors (from re-enrollment) is appraised against
+// whichever AK is actually live, without requiring the stale ones to be removed first.
+func verifyAgainstAnyAnchor(q *Quote, trustAnchors []*comid.KeyTriple) error {
+	var lastErr error
+	for _, ta := range trustAnchors {
+		akPub, err := extractAKKey(ta.VerifKeys)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if err := q.VerifySignature(akPub); err != nil {
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no trust anchor for the device")
+	}
+	return fmt.Errorf("no provisioned AK verifies the quote signature: %w", lastErr)
+}
+
 // parsePCRIndex reads a PCR register number from a reference value's measurement
 // name.
 func parsePCRIndex(name string) (int, error) {

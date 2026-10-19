@@ -90,17 +90,32 @@ func (o *Implementation) GetReferenceValueIDs(
 	trustAnchors []*comid.KeyTriple,
 	claims map[string]any,
 ) ([]*comid.Environment, error) {
-	if len(trustAnchors) != 1 {
-		return nil, fmt.Errorf("expected exactly 1 trust anchor; got %d", len(trustAnchors))
-	}
-	if trustAnchors[0].Environment.Class == nil {
-		return nil, handler.BadEvidence(
-			"trust anchor has no class; cannot locate reference values")
+	if len(trustAnchors) == 0 {
+		return nil, fmt.Errorf("no trust anchor for the device; cannot locate reference values")
 	}
 
-	return []*comid.Environment{
-		{Class: trustAnchors[0].Environment.Class},
-	}, nil
+	// A node may hold more than one anchor (re-enrollment); they are all for the same
+	// device and normally the same firmware class. Return each distinct class so the
+	// golden PCRs are found regardless of which anchor the quote is later verified
+	// against.
+	seen := map[string]bool{}
+	var envs []*comid.Environment
+	for _, ta := range trustAnchors {
+		if ta.Environment.Class == nil {
+			continue
+		}
+		key := fmt.Sprintf("%v", *ta.Environment.Class)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		envs = append(envs, &comid.Environment{Class: ta.Environment.Class})
+	}
+	if len(envs) == 0 {
+		return nil, handler.BadEvidence(
+			"no trust anchor carries a class; cannot locate reference values")
+	}
+	return envs, nil
 }
 
 // ValidateComid defers to the profile's TriplesValidator, which runs at
@@ -164,12 +179,8 @@ func (o *Implementation) ValidateEvidenceIntegrity(
 		return handler.BadEvidence(err)
 	}
 
-	if n := len(trustAnchors); n != 1 {
-		return fmt.Errorf("expected exactly one trust anchor; found %d", n)
-	}
-	akPub, err := extractAKKey(trustAnchors[0].VerifKeys)
-	if err != nil {
-		return handler.BadEvidence(err)
+	if len(trustAnchors) == 0 {
+		return fmt.Errorf("no trust anchor for the device")
 	}
 
 	q, err := DecodeQuote(b.Quote, b.Signature)
@@ -177,8 +188,14 @@ func (o *Implementation) ValidateEvidenceIntegrity(
 		return handler.BadEvidence(err)
 	}
 
-	// 1. The quote is signed by the device's enrolled AK.
-	if err := q.VerifySignature(akPub); err != nil {
+	// 1. The quote is signed by one of the device's enrolled AKs.
+	//
+	// A node may hold more than one AK trust anchor -- re-enrollment or a TPM reset
+	// provisions a new AK without the old anchor being removed (Veraison provisioning
+	// is append-only). The device proves which anchor is live by signing the quote:
+	// accept if any provisioned AK verifies it, and fail closed if none do. A stale
+	// anchor is simply never the one that matches.
+	if err := verifyAgainstAnyAnchor(q, trustAnchors); err != nil {
 		return handler.BadEvidence(err)
 	}
 

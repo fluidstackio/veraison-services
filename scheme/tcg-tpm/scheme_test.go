@@ -188,6 +188,39 @@ func TestValidateEvidenceIntegrity_RejectsWrongKey(t *testing.T) {
 	assert.Contains(t, err.Error(), "did not verify")
 }
 
+// TestValidateEvidenceIntegrity_AcceptsAmongMultipleAnchors covers re-enrollment:
+// the node holds several AK anchors and the quote is signed by only one of them.
+func TestValidateEvidenceIntegrity_AcceptsAmongMultipleAnchors(t *testing.T) {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	stale1, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	stale2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	nonce := newNonce()
+
+	// Two stale anchors flank the live one; order should not matter.
+	anchors := append(trustAnchor(t, &stale1.PublicKey), trustAnchor(t, &key.PublicKey)...)
+	anchors = append(anchors, trustAnchor(t, &stale2.PublicKey)...)
+
+	ev := &appraisal.Evidence{Data: makeBundle(t, key, nonce, goldenPCRs()), Nonce: nonce}
+	err := NewImplementation().ValidateEvidenceIntegrity(ev, anchors, nil)
+	require.NoError(t, err)
+}
+
+// TestValidateEvidenceIntegrity_RejectsWhenNoAnchorMatches: several anchors, none of
+// which signed the quote, must still fail closed.
+func TestValidateEvidenceIntegrity_RejectsWhenNoAnchorMatches(t *testing.T) {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	other1, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	other2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	nonce := newNonce()
+
+	anchors := append(trustAnchor(t, &other1.PublicKey), trustAnchor(t, &other2.PublicKey)...)
+
+	ev := &appraisal.Evidence{Data: makeBundle(t, key, nonce, goldenPCRs()), Nonce: nonce}
+	err := NewImplementation().ValidateEvidenceIntegrity(ev, anchors, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no provisioned AK verifies")
+}
+
 // TestValidateEvidenceIntegrity_RejectsForgedPCRValues is the check that makes
 // per-register appraisal safe: a genuine, fresh quote whose carried PCR values
 // have been swapped must fail the binding to the signed composite digest.
@@ -304,6 +337,16 @@ func TestGetReferenceValueIDs_KeysByClass(t *testing.T) {
 	require.Len(t, envs, 1)
 	require.NotNil(t, envs[0].Class)
 	require.Nil(t, envs[0].Instance)
+}
+
+// TestGetReferenceValueIDs_MultipleAnchorsDedupeClass: several same-class anchors
+// (re-enrollment) collapse to a single class environment.
+func TestGetReferenceValueIDs_MultipleAnchorsDedupeClass(t *testing.T) {
+	ta := append(trustAnchor(t, &mustKey(t).PublicKey), trustAnchor(t, &mustKey(t).PublicKey)...)
+	envs, err := NewImplementation().GetReferenceValueIDs(ta, nil)
+	require.NoError(t, err)
+	require.Len(t, envs, 1)
+	require.NotNil(t, envs[0].Class)
 }
 
 func mustKey(t *testing.T) *ecdsa.PrivateKey {
