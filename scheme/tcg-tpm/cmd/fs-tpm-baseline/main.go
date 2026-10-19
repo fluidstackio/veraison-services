@@ -109,13 +109,12 @@ type pending struct {
 }
 
 type server struct {
-	reg      *admission.Registry
-	verifier *admission.Verifier
-	prov     *provClient
-	tofu     *tofuStore
-	force    bool
-	ttl      time.Duration
-	nonces   sync.Map // baseline_id -> *pending
+	live   *liveRegistry // the collector-shared pin registry, reloaded on change
+	prov   *provClient
+	tofu   *tofuStore
+	force  bool
+	ttl    time.Duration
+	nonces sync.Map // baseline_id -> *pending
 }
 
 func run(args []string) error {
@@ -132,7 +131,7 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("enrollment CA: %w", err)
 	}
-	reg, err := admission.LoadRegistry(cfg.pinFile)
+	live, err := newLiveRegistry(cfg.pinFile)
 	if err != nil {
 		return fmt.Errorf("pin registry: %w", err)
 	}
@@ -146,22 +145,30 @@ func run(args []string) error {
 	}
 
 	s := &server{
-		reg:      reg,
-		verifier: admission.NewVerifier(reg, nil),
-		prov:     prov,
-		tofu:     tofu,
-		force:    cfg.force,
-		ttl:      cfg.challengeTTL,
+		live:  live,
+		prov:  prov,
+		tofu:  tofu,
+		force: cfg.force,
+		ttl:   cfg.challengeTTL,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+wire.PathBaselineChallenge, s.handleChallenge)
 	mux.HandleFunc("POST "+wire.PathBaselineMeasurements, s.handleMeasurements)
 
+	// mTLS: the device must present a cert chaining to the enrollment CA, and the
+	// pin/EK check runs against the current shared registry (reloaded on change), so
+	// a device enrolled after this server started is still admitted.
 	httpServer := &http.Server{
-		Addr:      cfg.listen,
-		Handler:   mux,
-		TLSConfig: s.verifier.ServerTLSConfig(serverCert, enrollPool),
+		Addr:    cfg.listen,
+		Handler: mux,
+		TLSConfig: &tls.Config{
+			MinVersion:       tls.VersionTLS12,
+			Certificates:     []tls.Certificate{serverCert},
+			ClientAuth:       tls.RequireAndVerifyClientCert,
+			ClientCAs:        enrollPool,
+			VerifyConnection: s.live.verifyConnection,
+		},
 	}
 	if cfg.force {
 		log.Printf("WARNING: --force set; an existing class baseline will be overwritten")
@@ -252,7 +259,12 @@ func (s *server) handleMeasurements(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The device must be enrolled, so we know its firmware class and its pinned AK.
-	entry, ok := s.reg.ByNodeID(pe.nodeID)
+	reg, err := s.live.current()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("loading pin registry: %v", err))
+		return
+	}
+	entry, ok := reg.ByNodeID(pe.nodeID)
 	if !ok {
 		writeErr(w, http.StatusForbidden, "device is not enrolled")
 		return
