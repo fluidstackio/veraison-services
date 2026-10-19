@@ -1,0 +1,90 @@
+name: tcg-tpm
+
+# The TCG-TPM connect-back services -- the enrollment/attestation collector and the
+# TOFU golden-measurement baseline -- deployed against a local Veraison.
+#
+# The two run as independent processes but share one pin registry on a named volume:
+# the collector writes a device's pin at enrollment, the baseline reads it (live,
+# reloaded on change) to authenticate that same device. Both reach Veraison over the
+# external `veraison-net` the Veraison docker deployment created, by service name.
+#
+# Prereqs: Veraison is up (deployments/docker: `make && ./veraison start`), and the
+# PKI exists (`./gen-pki.sh`). See README.md.
+
+services:
+  collector:
+    build:
+      context: ../../../
+      dockerfile: scheme/tcg-tpm/deploy/Dockerfile.collector
+    image: fluidstack/fs-tpm-collector:local
+    restart: unless-stopped
+    command:
+      - --listen=:9443
+      - --server-cert=/pki/server.crt
+      - --server-key=/pki/server.key
+      - --enrollment-ca-cert=/pki/enrollment-ca.crt
+      - --enrollment-ca-key=/pki/enrollment-ca.key
+      - --bootstrap-ca-cert=/pki/bootstrap-ca.crt
+      - --st-ca-cert=/pki/st-ca.crt
+      - --pin-file=/registry/pins.json
+      - --veraison-url=https://verification-service:8443
+      - --provision-url=https://provisioning-service:9443
+      - --veraison-ca=/pki/veraison-rootCA.crt
+      - --veraison-client-cert=/pki/veraison-client.crt
+      - --veraison-client-key=/pki/veraison-client.key
+      # --ek-allowlist is omitted: EK endorsement checking is off (lab). In production
+      # mount the ODM/foundry EK inventory and add --ek-allowlist=/pki/endorsed-eks.txt.
+    volumes:
+      - ./pki:/pki:ro
+      - registry:/registry
+    ports:
+      # Host 19443, not 9443: the Veraison provisioning service already publishes 9443
+      # on the host. In-cluster the collector still listens on 9443 (collector.lab:9443).
+      - "19443:9443"
+    networks:
+      tcg:
+        aliases: [collector.lab]
+      veraison-net:
+
+  baseline:
+    build:
+      context: ../../../
+      dockerfile: scheme/tcg-tpm/deploy/Dockerfile.baseline
+    image: fluidstack/fs-tpm-baseline:local
+    restart: unless-stopped
+    command:
+      - --listen=:9444
+      - --server-cert=/pki/server.crt
+      - --server-key=/pki/server.key
+      - --enrollment-ca-cert=/pki/enrollment-ca.crt
+      - --pin-file=/registry/pins.json
+      - --provision-url=https://provisioning-service:9443
+      - --veraison-ca=/pki/veraison-rootCA.crt
+      - --veraison-client-cert=/pki/veraison-client.crt
+      - --veraison-client-key=/pki/veraison-client.key
+      - --tofu-file=/registry/tofu.json
+      # Add --force to re-baseline a class that already has golden PCRs (a firmware update).
+    volumes:
+      - ./pki:/pki:ro
+      - registry:/registry
+    ports:
+      - "9444:9444"
+    networks:
+      tcg:
+        aliases: [baseline.lab]
+      veraison-net:
+
+volumes:
+  # The shared pin registry (and the baseline's TOFU record). The collector owns the
+  # registry; the baseline reads it.
+  registry:
+
+networks:
+  # Created by the Veraison docker deployment; both services join it to reach
+  # verification-service / provisioning-service by name.
+  veraison-net:
+    external: true
+  # Device-facing network. A device (or the sim) joins it to dial collector.lab /
+  # baseline.lab; external devices use the published ports instead.
+  tcg:
+    driver: bridge
