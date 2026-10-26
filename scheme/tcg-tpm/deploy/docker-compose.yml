@@ -31,6 +31,8 @@ services:
       # own (<node>-server.json) and each device's uploaded, verified one
       # (<node>-client.json).
       - --enroll-log-dir=/registry/enroll-logs
+      # Append-only interaction log for the attestation dashboard (fs-dash-export).
+      - --events-file=/registry/events.jsonl
       # Replace a device's AK anchor on re-enrollment (one live anchor per node).
       # Requires the Veraison store's force option (set in config.yaml.template).
       - --replace-anchor-on-reenroll
@@ -41,6 +43,20 @@ services:
       - --veraison-client-key=/pki/veraison-client.key
       # --ek-allowlist is omitted: EK endorsement checking is off (lab). In production
       # mount the ODM/foundry EK inventory and add --ek-allowlist=/pki/endorsed-eks.txt.
+      #
+      # Services API (operators / foundry), its own listener and client CA. The
+      # onboarding routes live here: POST /v1/onboard mints an EK-bound, single-use
+      # (max 7 day) bootstrap credential and returns the device bring-up bundle.
+      - --services-listen=:9445
+      - --services-ca-cert=/pki/services-ca.crt
+      - --bootstrap-ca-key=/pki/bootstrap-ca.key
+      - --public-url=https://collector.lab:9443
+      - --attestor-bin=arm64=/opt/attestor/linux-arm64/fs-tpm-attestor
+      - --attestor-bin=amd64=/opt/attestor/linux-amd64/fs-tpm-attestor
+      - --packaging-dir=/opt/packaging
+      - --onboard-file=/registry/onboard.json
+      # Legacy unbound bootstrap credentials (gen-sim-pki.sh) are still accepted in
+      # the lab; production sets --require-bound-bootstrap.
     volumes:
       - ./pki:/pki:ro
       - registry:/registry
@@ -48,6 +64,8 @@ services:
       # Host 19443, not 9443: the Veraison provisioning service already publishes 9443
       # on the host. In-cluster the collector still listens on 9443 (collector.lab:9443).
       - "19443:9443"
+      # Services API (onboarding, endorsements) for operators on the host.
+      - "19445:9445"
     networks:
       tcg:
         aliases: [collector.lab]

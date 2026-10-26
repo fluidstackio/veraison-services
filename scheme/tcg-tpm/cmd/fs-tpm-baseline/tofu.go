@@ -28,10 +28,19 @@ type tofuStore struct {
 // when, which registers, and the composite digest the quote signed (so an operator
 // can tell two baselines apart without re-reading Veraison).
 type tofuRecord struct {
-	Class       string    `json:"class"`
-	NodeID      string    `json:"node_id"`
-	PCRs        []int     `json:"pcrs"`
-	PCRDigest   string    `json:"pcr_digest"`
+	Class     string `json:"class"`
+	NodeID    string `json:"node_id"`
+	PCRs      []int  `json:"pcrs"`
+	PCRDigest string `json:"pcr_digest"`
+	// PCRValues holds the golden value of each register (key: PCR index as a
+	// decimal string, value: lowercase hex), i.e. exactly what the CoRIM carries,
+	// so the dashboard can show the reference values without reading Veraison.
+	// Absent on records written before this field existed.
+	PCRValues map[string]string `json:"pcr_values,omitempty"`
+	// CoRIMSHA256 is the hex sha256 of the CoRIM bytes submitted to Veraison --
+	// the identity of what was provisioned, for an auditor to match against the
+	// provisioning service's own record.
+	CoRIMSHA256 string    `json:"corim_sha256,omitempty"`
 	BaselinedAt time.Time `json:"baselined_at"`
 }
 

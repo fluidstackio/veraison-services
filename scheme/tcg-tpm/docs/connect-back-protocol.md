@@ -212,9 +212,12 @@ Attestation (mTLS, **per-device** client cert):
 - `GET  /v1/attest/challenge` → resp `{attest_id, nonce_b64}`.
 - `POST /v1/attest/evidence` (query `attest_id`), body = CBOR bundle;
   resp `{ear, tier}` or `409 {detection}`.
-- `POST /v1/attest/renew` → body `{csr_pem}`; resp `{client_cert_pem}` or
-  `403 {detection}`. Re-signs a fresh per-device cert for the EK already bound to
-  this channel; no credential activation.
+- `POST /v1/attest/renew` → body `{csr_pem, attestor?}`; resp
+  `{client_cert_pem, attestor?}` or `403 {detection}`. Re-signs a fresh
+  per-device cert for the EK already bound to this channel; no credential
+  activation.
+- `GET  /v1/attest/binary?arch=` → the attestor build for that architecture
+  (`X-Attestor-Version`, `X-Attestor-SHA256`), see §11.
 
 All failures are **fail-closed**: no cert issued, no EAR returned, a detection
 emitted. `enroll_id` / `attest_id` are short-lived, single-use, and bound to the
@@ -322,3 +325,77 @@ protocol):
 Also deferred to implementation (not blocking the interface): bootstrap key storage
 on the device (overlay file vs TPM-resident) and bootstrap cert revocation/rotation
 mechanics.
+
+## 10. Onboarding: issuing the connect-back bundle
+
+A new box needs four things to connect back: the attestor binary, the
+first-boot runner, a rendered config (collector URL, server SPKI pin) and a
+bootstrap credential. The collector's **services listener** (operator CA, its
+own port) issues all four as one download:
+
+```
+POST /v1/onboard            {"node_id": "...", "ek_sha256": "<64 hex>", "platform": "...",
+                             "validity": "72h", "arch": "arm64", "format": "tar"|"json"}
+  → 201 application/gzip    og-<node>.tar.gz  (X-Onboard-Fingerprint, X-Onboard-Not-After)
+  → 201 application/json    the pieces, for an integrator that renders its own overlay
+GET  /v1/onboard            every issued credential and its status
+DELETE /v1/onboard/{fp}     revoke one before it is used
+```
+
+The bundle is the same layout `packaging/package-device.sh` produces, built
+from the same `first-boot.sh` and config template, so the two are
+interchangeable on the device.
+
+### The credential
+
+The bootstrap credential an onboarding bundle carries differs from the legacy
+ZTP one in three ways, each enforced by the collector on `/v1/enroll/`:
+
+| Property | Enforcement |
+|---|---|
+| **EK-bound** -- carries `urn:fluidstack:tpm:ek-sha256:<hash>` | `enroll/ek` compares the SAN with the EK the device offers; any other EK is refused with `bootstrap-ek-mismatch`. The hash comes from the ODM/foundry inventory or from `fs-tpm-attestor provision` on the box; with `--ek-allowlist` loaded, issuing for an EK outside the inventory is refused. |
+| **Short-lived** -- at most 7 days (`admission.MaxBoundBootstrapValidity`) | minted with that cap; the chain check refuses it after `notAfter`. |
+| **Single-use** -- enrols one device | consumed (by certificate fingerprint, persisted in `--onboard-file`) the moment `enroll/activate` pins the device; presented again it is refused with `bootstrap-credential-reused`. Re-checked at activate, so two racing enrolments cannot both succeed. Issuing a second credential for the same node supersedes the first; an operator can revoke one outright. |
+
+Stolen from a bundle, the credential is therefore worth one enrolment of one
+specific TPM within one week -- and only until that TPM enrols. It still
+authenticates only the *channel*: EK chain validation and credential
+activation inside the channel are unchanged (§4).
+
+Unbound credentials (`fs-bootstrap-cert` without `--ek-sha256`, the existing
+ZTP overlays) keep working unless the collector runs with
+`--require-bound-bootstrap`, which reports them as `bootstrap-unbound`.
+
+### Detections added
+
+`bootstrap-ek-mismatch` (critical), `bootstrap-credential-reused` (high),
+`bootstrap-unbound` (medium), all in the enrol phase; the dashboard's severity
+table and `fs-dash-export` carry the same mapping. Issuance itself is recorded
+as the event `enroll.onboard` / `issued` for the node.
+
+
+## 11. Attestor delivery and the attestation schedule
+
+**Delivery.** `enroll/activate` (and `attest/renew`) carry what the device is
+running -- `attestor: {version, arch, sha256}` of its own executable -- and the
+reply carries an `attestor` offer: the build the collector ships for that
+architecture (`--attestor-bin arch=path`, hashed at startup) with `required`
+true when the hashes differ or the device reported none. The device fetches it
+from `GET /v1/attest/binary?arch=` with the per-device credential it was just
+issued, verifies size and sha-256 against the offer, and with
+`--install-attestor` renames it over its own executable (`first-boot.sh` does
+this). A bring-up bundle can therefore carry any attestor that can enrol; the
+box ends up running the build the collector expects, delivered over the same
+pinned mTLS channel its evidence travels on. The collector never pushes: devices
+dial out, the collector answers. Each delivery is the event `enroll.attestor`.
+
+**Schedule.** After enrolment `first-boot.sh` runs
+`fs-tpm-attestor schedule install --config fs-attestor.conf --every 60m`,
+which installs a systemd oneshot service + timer (`OnUnitActiveSec=1h`,
+persistent, randomised start) where systemd runs, a `/etc/cron.d/fs-tpm-attest`
+entry where it does not, or prints the loop command
+(`attest --config CONF --every 60m`) for a box with neither. Every run is
+`attest --config CONF`: it reads the bundle's config, renews the credential
+first when it is within 24 h of expiry (`--renew-before`), then attests. A
+failed round is logged and the next one runs; the collector's record of missed
+attestations is the finding, not a stopped device.

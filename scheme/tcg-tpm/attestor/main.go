@@ -30,10 +30,11 @@ import (
 	"strings"
 
 	"github.com/veraison/services/scheme/tcg-tpm/bundle"
+	"github.com/veraison/services/scheme/tcg-tpm/wire"
 )
 
-// Version is stamped into the bundle's agent_version.
-var Version = "fs-tpm-attestor/0.1.0"
+// Version is stamped into the bundle's agent_version and reported at enrolment.
+var Version = wire.AttestorVersion
 
 func main() {
 	if err := dispatch(os.Args[1:]); err != nil {
@@ -49,7 +50,7 @@ func main() {
 // because the other commands build on the same TPM quote.
 func dispatch(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: fs-tpm-attestor <provision|quote|enroll|attest|renew|baseline> [flags]")
+		return fmt.Errorf("usage: fs-tpm-attestor <provision|quote|enroll|attest|renew|baseline|schedule|version> [flags]")
 	}
 	switch args[0] {
 	case "provision":
@@ -64,8 +65,13 @@ func dispatch(args []string) error {
 		return runRenew(args[1:])
 	case "baseline":
 		return runBaseline(args[1:])
+	case "schedule":
+		return runSchedule(args[1:])
+	case "version":
+		fmt.Println(Version)
+		return nil
 	default:
-		return fmt.Errorf("unknown command %q (want provision|quote|enroll|attest|renew|baseline)", args[0])
+		return fmt.Errorf("unknown command %q (want provision|quote|enroll|attest|renew|baseline|schedule|version)", args[0])
 	}
 }
 

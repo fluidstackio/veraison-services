@@ -134,3 +134,34 @@ config, and no secret inside the artifact that ships to every device.
   (`../attestor`); this bundle drives them from `fs-attestor.conf`. If the
   attestor's provision flag surface differs, adjust the config/overlay — no
   packager change is needed for value-only differences.
+
+## Bundles from the collector (onboarding API)
+
+The collector can build this same bundle itself: `POST /v1/onboard` on its
+services listener returns `og-<node-id>.tar.gz` with a bootstrap credential
+that is **bound to the device's TPM EK, valid at most 7 days, and single-use**
+(consumed when the device enrols). It renders from this directory's
+`first-boot.sh` and `templates/fs-attestor.conf.in` (`--packaging-dir`), so
+nothing here changes for a device; only the issuing moves server-side.
+
+```bash
+curl --cert services-operator.crt --key services-operator.key --cacert server-ca.crt \
+     -H 'Content-Type: application/json' \
+     -d '{"node_id":"og-cm8100-0042","ek_sha256":"<64 hex>","platform":"opengear-cm8100/25.11.2","validity":"72h"}' \
+     -o og-cm8100-0042.tar.gz https://collector:9445/v1/onboard
+```
+
+The EK hash is what `fs-tpm-attestor provision` prints as `ek_sha256=` on the
+box, or the ODM/foundry inventory value. `package-device.sh` remains the
+offline path; give `fs-bootstrap-cert --ek-sha256 ...` to get the same bound,
+single-use credential for it.
+
+## After enrolment: delivery and schedule
+
+`first-boot.sh` now runs three steps: provision, enroll (with
+`--install-attestor`, so if the collector ships a different attestor build for
+this architecture the box fetches it over its new credential, verifies the
+hash and installs it over itself), and `schedule install`, which makes the box
+attest every `ATTEST_EVERY` (default 60m) via a systemd timer or a cron.d
+entry, renewing the credential before it expires. See
+`docs/connect-back-protocol.md` §11.

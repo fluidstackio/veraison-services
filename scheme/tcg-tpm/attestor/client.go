@@ -43,6 +43,9 @@ func runEnroll(args []string) error {
 	outCert := fs.String("out-cert", "client.crt", "where to write the issued client certificate")
 	enrollLog := fs.String("enroll-log", "enroll-log.json", "where to write the signed enrollment transcript")
 	logUploadURL := fs.String("log-upload-url", "", "where to upload the signed enrollment transcript (default: the collector); \"none\" to skip")
+	attestorOut := fs.String("attestor-out", "", "where to write an attestor build the collector delivers (default: <this executable>.new)")
+	installAttestor := fs.Bool("install-attestor", false, "replace this executable with the delivered build (atomic rename) instead of leaving it beside it")
+	noFetch := fs.Bool("no-fetch-attestor", false, "ignore an attestor offer from the collector")
 	_ = fs.Parse(args)
 
 	if *bootstrapCert == "" || *bootstrapKey == "" || *ekCert == "" {
@@ -62,7 +65,7 @@ func runEnroll(args []string) error {
 	lg := enrolllog.New(enrolllog.RoleClient, Version)
 	lg.Identify("", *platform, "")
 
-	keyPEM, certPEM, err := enrollFlow(ag, httpc, cc.collector, *platform, lg)
+	keyPEM, certPEM, offer, err := enrollFlow(ag, httpc, cc.collector, *platform, lg)
 	if err != nil {
 		if werr := enrolllog.WriteUnsigned(*enrollLog, lg.Finalize(enrolllog.OutcomeFailed)); werr != nil {
 			fmt.Fprintf(os.Stderr, "warning: writing enrollment log: %v\n", werr)
@@ -73,6 +76,24 @@ func runEnroll(args []string) error {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "enrolled; wrote %s and %s\n", *outCert, *outKey)
+
+	// The AK is established and we hold a per-device credential: if the collector
+	// ships a different attestor for this architecture, fetch it with that
+	// credential now, so the box attests with the build the collector expects.
+	if offer != nil && offer.Required && !*noFetch {
+		devc, err := dialer(*outCert, *outKey, cc.serverCA, cc.serverPin)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: not fetching attestor: %v\n", err)
+		} else if path, err := fetchAttestor(devc, cc.collector, offer, *attestorOut, *installAttestor); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: attestor delivery failed: %v\n", err)
+		} else if *installAttestor {
+			fmt.Fprintf(os.Stderr, "attestor %s/%s installed at %s (was %s)\n", offer.Version, offer.Arch, path, Version)
+		} else {
+			fmt.Fprintf(os.Stderr, "attestor %s/%s written to %s; install it over this executable to use it\n", offer.Version, offer.Arch, path)
+		}
+	} else if offer != nil {
+		fmt.Fprintf(os.Stderr, "attestor is current (%s/%s)\n", offer.Version, offer.Arch)
+	}
 
 	// Seal the transcript with the key the device just enrolled, carrying the issued
 	// cert so the collector can verify it. Then persist and upload it.
@@ -132,12 +153,38 @@ func sealAndShipEnrollLog(lg *enrolllog.Log, keyPEM, certPEM []byte, logPath, up
 func runAttest(args []string) error {
 	fs := flag.NewFlagSet("attest", flag.ExitOnError)
 	cc := addClientFlags(fs)
-	clientCert := fs.String("client-cert", "", "per-device client cert PEM (required)")
-	clientKey := fs.String("client-key", "", "per-device client key PEM (required)")
+	clientCert := fs.String("client-cert", "", "per-device client cert PEM (required unless --config)")
+	clientKey := fs.String("client-key", "", "per-device client key PEM (required unless --config)")
+	conf := fs.String("config", "", "bundle fs-attestor.conf: takes collector, pin, node id, TPM and credential paths from it (what `schedule` runs)")
+	every := fs.Duration("every", 0, "keep attesting at this interval (e.g. 60m) instead of once; the loop mode of the schedule")
+	rounds := fs.Int("rounds", 0, "with --every: stop after this many rounds (0 = forever)")
+	renewBefore := fs.Duration("renew-before", 24*time.Hour, "renew the credential when it expires within this long (--config mode)")
 	_ = fs.Parse(args)
 
+	if *conf != "" {
+		ac, err := attestConfigFrom(*conf)
+		if err != nil {
+			return err
+		}
+		round := func() error {
+			ear, err := attestOnce(ac, cc.serverCA, *renewBefore, func(q quoteConfig) tpmAgent { return newExecAgent(q, "", "") })
+			if err != nil {
+				return err
+			}
+			fmt.Printf("%s %s\n", time.Now().UTC().Format(time.RFC3339), earSummary(ear))
+			return nil
+		}
+		if *every <= 0 {
+			return round()
+		}
+		ctx, cancel := loopContext()
+		defer cancel()
+		fmt.Fprintf(os.Stderr, "attesting %s every %s (renew when < %s left)\n", ac.nodeID, *every, *renewBefore)
+		attestLoop(ctx, *every, *rounds, round)
+		return nil
+	}
 	if *clientCert == "" || *clientKey == "" {
-		return fmt.Errorf("--client-cert and --client-key are required")
+		return fmt.Errorf("--client-cert and --client-key are required (or --config)")
 	}
 	if err := cc.check(); err != nil {
 		return err
@@ -201,16 +248,16 @@ func runRenew(args []string) error {
 
 // enrollFlow runs the enrollment handshake and returns the device's new client key
 // and the issued certificate. It records every step and its result into lg.
-func enrollFlow(ag tpmAgent, httpc *http.Client, base, platform string, lg *enrolllog.Log) (keyPEM, certPEM []byte, err error) {
+func enrollFlow(ag tpmAgent, httpc *http.Client, base, platform string, lg *enrolllog.Log) (keyPEM, certPEM []byte, offer *wire.AttestorOffer, err error) {
 	ekPEM, err := ag.EKCertPEM()
 	if err != nil {
-		return nil, nil, lg.Fail("read-ek-cert", err)
+		return nil, nil, nil, lg.Fail("read-ek-cert", err)
 	}
 	lg.OK("read-ek-cert", "EK certificate read from the TPM")
 
 	akPubPEM, akName, err := ag.AK()
 	if err != nil {
-		return nil, nil, lg.Fail("read-ak", err)
+		return nil, nil, nil, lg.Fail("read-ak", err)
 	}
 	lg.OK("read-ak", "AK public key and name read from the TPM")
 
@@ -221,28 +268,28 @@ func enrollFlow(ag tpmAgent, httpc *http.Client, base, platform string, lg *enro
 		AKNameB64: base64.StdEncoding.EncodeToString(akName),
 		Platform:  platform,
 	}, &ekResp); err != nil {
-		return nil, nil, lg.Fail("enroll/ek", fmt.Errorf("enroll/ek: %w", err))
+		return nil, nil, nil, lg.Fail("enroll/ek", fmt.Errorf("enroll/ek: %w", err))
 	}
 	lg.Identify("", "", ekResp.EnrollID)
 	lg.OK("enroll/ek", "collector returned a credential-activation challenge")
 
 	credBlob, err := base64.StdEncoding.DecodeString(ekResp.CredBlobB64)
 	if err != nil {
-		return nil, nil, lg.Fail("decode-challenge", fmt.Errorf("decoding cred blob: %w", err))
+		return nil, nil, nil, lg.Fail("decode-challenge", fmt.Errorf("decoding cred blob: %w", err))
 	}
 	secretBlob, err := base64.StdEncoding.DecodeString(ekResp.SecretBlobB64)
 	if err != nil {
-		return nil, nil, lg.Fail("decode-challenge", fmt.Errorf("decoding secret blob: %w", err))
+		return nil, nil, nil, lg.Fail("decode-challenge", fmt.Errorf("decoding secret blob: %w", err))
 	}
 	recovered, err := ag.ActivateCredential(credBlob, secretBlob)
 	if err != nil {
-		return nil, nil, lg.Fail("activate-credential", fmt.Errorf("credential activation: %w", err))
+		return nil, nil, nil, lg.Fail("activate-credential", fmt.Errorf("credential activation: %w", err))
 	}
 	lg.OK("activate-credential", "TPM recovered the challenge secret (AK is on this EK)")
 
 	keyPEM, csrPEM, err := genKeyCSR()
 	if err != nil {
-		return nil, nil, lg.Fail("generate-key-csr", err)
+		return nil, nil, nil, lg.Fail("generate-key-csr", err)
 	}
 	lg.OK("generate-key-csr", "generated the per-device key and CSR")
 
@@ -251,11 +298,15 @@ func enrollFlow(ag tpmAgent, httpc *http.Client, base, platform string, lg *enro
 		EnrollID:           ekResp.EnrollID,
 		RecoveredSecretB64: base64.StdEncoding.EncodeToString(recovered),
 		CSRPEM:             csrPEM,
+		Attestor:           selfInfo(),
 	}, &certResp); err != nil {
-		return nil, nil, lg.Fail("enroll/activate", fmt.Errorf("enroll/activate: %w", err))
+		return nil, nil, nil, lg.Fail("enroll/activate", fmt.Errorf("enroll/activate: %w", err))
 	}
 	lg.OK("enroll/activate", "collector issued the per-device client certificate")
-	return keyPEM, []byte(certResp.ClientCertPEM), nil
+	if certResp.Attestor != nil && certResp.Attestor.Required {
+		lg.OK("attestor-offer", fmt.Sprintf("collector offers attestor %s/%s (%s)", certResp.Attestor.Version, certResp.Attestor.Arch, certResp.Attestor.SHA256[:12]))
+	}
+	return keyPEM, []byte(certResp.ClientCertPEM), certResp.Attestor, nil
 }
 
 // attestFlow runs one attestation round and returns the verifier's EAR.
@@ -288,7 +339,7 @@ func renewFlow(httpc *http.Client, base string) (keyPEM, certPEM []byte, err err
 		return nil, nil, err
 	}
 	var certResp wire.CertResponse
-	if err := postJSON(httpc, base+wire.PathAttestRenew, wire.RenewRequest{CSRPEM: csrPEM}, &certResp); err != nil {
+	if err := postJSON(httpc, base+wire.PathAttestRenew, wire.RenewRequest{CSRPEM: csrPEM, Attestor: selfInfo()}, &certResp); err != nil {
 		return nil, nil, fmt.Errorf("attest/renew: %w", err)
 	}
 	return keyPEM, []byte(certResp.ClientCertPEM), nil
@@ -518,4 +569,34 @@ func writeFiles(keyPath string, keyPEM []byte, certPath string, certPEM []byte) 
 		return fmt.Errorf("writing cert: %w", err)
 	}
 	return nil
+}
+
+// earSummary pulls ear.status out of a collector response for the loop's log
+// line, falling back to a size so a terse EAR is still visible.
+func earSummary(ear []byte) string {
+	var r struct {
+		Tier   string `json:"tier"`
+		Result string `json:"result"`
+	}
+	if err := json.Unmarshal(ear, &r); err == nil {
+		if r.Tier != "" {
+			return "ear.status=" + r.Tier
+		}
+		// The verifier session wraps the EAR as a JWT; read its submods' status.
+		if parts := strings.Split(r.Result, "."); len(parts) == 3 {
+			if payload, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
+				var e struct {
+					Submods map[string]struct {
+						Status string `json:"ear.status"`
+					} `json:"submods"`
+				}
+				if json.Unmarshal(payload, &e) == nil {
+					for scheme, sm := range e.Submods {
+						return "ear.status=" + sm.Status + " (" + scheme + ")"
+					}
+				}
+			}
+		}
+	}
+	return fmt.Sprintf("attested (%d bytes)", len(ear))
 }

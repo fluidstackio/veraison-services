@@ -146,6 +146,10 @@ func (c *collector) servicesHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/devices", c.servicesOnly(c.handleListDevices))
 	mux.HandleFunc("GET /v1/devices/{node}/endorsement", c.servicesOnly(c.handleGetEndorsement))
+	// Onboarding: issue a bound single-use bootstrap credential + bundle.
+	mux.HandleFunc("POST /v1/onboard", c.servicesOnly(c.handleOnboard))
+	mux.HandleFunc("GET /v1/onboard", c.servicesOnly(c.handleOnboardList))
+	mux.HandleFunc("DELETE /v1/onboard/{fp}", c.servicesOnly(c.handleOnboardRevoke))
 	return mux
 }
 

@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+# fs-attestz-bridge: the switch-owner side of OpenConfig attestz, plus the static
+# fs-attestz-device builds (one per switch architecture) that device-mode
+# packages ship. Build context is the repository root (see docker-compose.yml).
+FROM golang:1.26-bookworm AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY . .
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/fs-attestz-bridge \
+      ./scheme/tcg-tpm/attestz/cmd/fs-attestz-bridge \
+ && for arch in amd64 arm64; do \
+      CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w" \
+        -o /out/device/linux-$arch/fs-attestz-device ./scheme/tcg-tpm/attestz/cmd/fs-attestz-device; \
+    done
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates openssl \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/fs-attestz-bridge /usr/local/bin/fs-attestz-bridge
+# Shipped inside device packages; never executed in this image.
+COPY --from=build /out/device /opt/attestz-device
+COPY scheme/tcg-tpm/attestz/deploy/gen-pki.sh /opt/attestz/gen-pki.sh
+RUN chmod +x /opt/attestz/gen-pki.sh
+WORKDIR /state
+EXPOSE 9446
+ENTRYPOINT ["/usr/local/bin/fs-attestz-bridge"]

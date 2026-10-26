@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"github.com/veraison/services/scheme/tcg-tpm/admission"
 	"os"
 	"path/filepath"
 )
@@ -169,6 +170,14 @@ func provision(cfg provisionConfig) error {
 	fmt.Fprintf(os.Stderr, "  EK (%s) persisted at %s\n", cfg.ekAlg, cfg.ekHandle)
 	fmt.Fprintf(os.Stderr, "  AK (ecc/sha256/ecdsa) persisted at %s\n", cfg.akHandle)
 	fmt.Fprintf(os.Stderr, "  wrote %s (EK cert PEM, from %s), %s, %s\n", cfg.outEKCert, src, cfg.outAKPub, cfg.outAKName)
+	// The value an operator binds an onboarding credential to (POST /v1/onboard
+	// ek_sha256). Printed to stdout so it can be captured on its own.
+	if ekCert, err := x509.ParseCertificate(der); err == nil {
+		if ekSHA, err := admission.EKSHA256(ekCert.PublicKey); err == nil {
+			fmt.Fprintf(os.Stderr, "  EK sha-256 (for onboarding ek_sha256): %s\n", ekSHA)
+			fmt.Printf("ek_sha256=%s\n", ekSHA)
+		}
+	}
 	fmt.Fprintf(os.Stderr, "next: enroll --ek-cert %s --ek-ctx %s --ak-ctx %s\n", cfg.outEKCert, cfg.ekHandle, cfg.akHandle)
 	return nil
 }

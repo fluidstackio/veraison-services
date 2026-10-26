@@ -51,7 +51,7 @@ fs-tpm-attestor enroll --tpm "$TPM" --collector "$COLLECTOR" --server-pin "$PIN"
     --platform "${PLATFORM:-opengear-cm8100/25.11.2}" \
     --bootstrap-cert "/pki/bootstrap-$NODE.crt" --bootstrap-key "/pki/bootstrap-$NODE.key" \
     --ek-cert /tmp/ek.crt --ek-ctx 0x81010001 --ak-ctx 0x81010002 \
-    --out-cert /tmp/client.crt --out-key /tmp/client.key
+    --out-cert /tmp/client.crt --out-key /tmp/client.key --install-attestor
 echo "--- issued per-device client cert ---"
 openssl x509 -in /tmp/client.crt -noout -subject -ext subjectAltName
 

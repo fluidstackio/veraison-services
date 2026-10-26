@@ -64,7 +64,7 @@ if [[ -n "${PLATFORM:-}" ]]; then
     platform_args=(--platform "$PLATFORM")
 fi
 
-printf '==> [1/2] provision: TPM setup for node %s\n' "$NODE_ID" >&2
+printf '==> [1/3] provision: TPM setup for node %s\n' "$NODE_ID" >&2
 # `provision` persists the EK/AK handles and extracts the EK certificate the
 # enroll step presents. Added by the attestor; driven here from the overlay.
 "$ATTESTOR_BIN" provision \
@@ -75,7 +75,7 @@ printf '==> [1/2] provision: TPM setup for node %s\n' "$NODE_ID" >&2
     --out-ak-pub "${AK_PUB:-ek/ak.pub}" \
     --out-ak-name "${AK_NAME:-ek/ak.name}"
 
-printf '==> [2/2] enroll: earn the per-device credential\n' >&2
+printf '==> [2/3] enroll: earn the per-device credential\n' >&2
 "$ATTESTOR_BIN" enroll \
     --collector "$COLLECTOR_URL" \
     --server-pin "$SERVER_PIN" \
@@ -89,13 +89,19 @@ printf '==> [2/2] enroll: earn the per-device credential\n' >&2
     --tpm "${TPM:-device:/dev/tpmrm0}" \
     "${platform_args[@]}" \
     --out-cert "${CLIENT_CERT:-state/client.crt}" \
-    --out-key "${CLIENT_KEY:-state/client.key}"
+    --out-key "${CLIENT_KEY:-state/client.key}" \
+    --install-attestor
 
 # Lock down the issued client key.
 if [[ -f "${CLIENT_KEY:-state/client.key}" ]]; then
     chmod 0600 "${CLIENT_KEY:-state/client.key}"
 fi
 
+if [[ "${ATTEST_EVERY:-60m}" != "none" ]]; then
+    printf '==> [3/3] schedule: attest every %s\n' "${ATTEST_EVERY:-60m}" >&2
+    "$ATTESTOR_BIN" schedule install --config "$CONFIG" --every "${ATTEST_EVERY:-60m}" \
+        ${SCHEDULE_MODE:+--mode "$SCHEDULE_MODE"}
+fi
 printf '==> done. node %s enrolled; client cred at %s / %s\n' \
     "$NODE_ID" "${CLIENT_CERT:-state/client.crt}" "${CLIENT_KEY:-state/client.key}" >&2
 printf 'routine attestation:\n' >&2

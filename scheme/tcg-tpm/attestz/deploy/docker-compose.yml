@@ -1,0 +1,205 @@
+name: fs-attestz
+
+# The attestz lab, entirely in containers: the bridge's two long-running
+# services, one-shot bridge commands, and two stand-in switches. Nothing here
+# runs on the host; `make` in ../ wraps the commands below.
+#
+#   make build                                   images
+#   make pki                                     lab PKI into ./pki (once)
+#   cp <ingest token> secrets/ingest.tok         dashboard bearer token (0600)
+#   docker compose up -d serve worklist          issuance API + dashboard worklist
+#   docker compose --profile e2e up -d switch    run a downloaded package (./packages/*.tar.gz)
+#   make enroll NODES=sim-leaf1 / make baseline / make attest
+#
+# Prereqs: the Veraison docker deployment (external network `veraison-net`), its
+# lab client credential in ../../deploy/pki (collector `gen-pki.sh`), and the
+# dashboard (`bare-metal-dashboard` compose project) for the worklist.
+
+x-bridge: &bridge
+  image: fluidstack/fs-attestz-bridge:local
+  build:
+    context: ../../../../
+    dockerfile: scheme/tcg-tpm/attestz/deploy/Dockerfile.bridge
+  volumes:
+    - ./pki:/pki:ro
+    - ../../deploy/pki:/veraison-pki:ro
+    - ./secrets:/secrets:ro
+    - state:/state
+
+services:
+  # Issuance API: a device-mode switch presents the single-use token from its
+  # package and gets its IAK/IDevID from the self-vendor CA. Switches reach it
+  # as bridge.lab:9446 on the attestz network, or via the published port.
+  serve:
+    <<: *bridge
+    command:
+      - serve
+      - --issue-listen=:9446
+      - --issue-cert=/pki/issue.crt
+      - --issue-key=/pki/issue.key
+      - --self-vendor-ca-cert=/pki/self-vendor-ca.crt
+      - --self-vendor-ca-key=/pki/self-vendor-ca.key
+      - --package-file=/state/packages.json
+    ports:
+      - "${ISSUE_PORT:-9446}:9446"
+    networks:
+      attestz:
+        aliases: [bridge.lab]
+    restart: unless-stopped
+
+  # Dashboard worklist: produce each requested enrollment package and push it
+  # back. attestz transports are built here; connect-back (Opengear) bundles
+  # are minted by the collector's onboarding API (--onboard-*), reached as
+  # collector.lab:9445 on the collector's device network. The signer flags
+  # describe the device an attestz-device package will run on: the lab
+  # runner has a swtpm on localhost; a real device uses /dev/tpmrm0 (the
+  # defaults), so drop --tpm for production.
+  worklist:
+    <<: *bridge
+    command:
+      - worklist
+      - --dashboard-url=${DASHBOARD_URL:-http://app:3000}
+      - --token-file=/secrets/ingest.tok
+      - --site=${SITE:-lab}
+      - --owner-ca-cert=/pki/owner-ca.crt
+      - --device-bin=amd64=/opt/attestz-device/linux-amd64/fs-attestz-device
+      - --device-bin=arm64=/opt/attestz-device/linux-arm64/fs-attestz-device
+      - --issue-url=${ISSUE_URL:-https://bridge.lab:9446}
+      - --issue-ca=/pki/issue-ca.crt
+      - --package-file=/state/packages.json
+      - --tpm=${DEVICE_TPM:-swtpm:host=127.0.0.1,port=2321}
+      - --ak-ctx=0x81010003
+      - --chassis-manufacturer=${CHASSIS_MFR:-Lab}
+      - --chassis-part=${CHASSIS_PART:-SIM-7280}
+      - --onboard-url=${ONBOARD_URL:-https://collector.lab:9445}
+      - --onboard-ca=/veraison-pki/server-ca.crt
+      - --onboard-client-cert=/veraison-pki/services-operator.crt
+      - --onboard-client-key=/veraison-pki/services-operator.key
+      - --poll=${POLL:-30s}
+    depends_on: [serve]
+    networks: [attestz, dashboard, tcg]
+    restart: unless-stopped
+
+  # Scheduled attestation of the enrolled fleet (profile `attest`).
+  attest:
+    <<: *bridge
+    profiles: [attest]
+    command:
+      - run
+      - --interval=${ATTEST_INTERVAL:-1h}
+      - --dashboard-url=${DASHBOARD_URL:-http://app:3000}
+      - --token-file=/secrets/ingest.tok
+      - --site=${SITE:-lab}
+      - --state-dir=/state/switches
+      - --vendor-ca=/pki/vendor-bundle.crt
+      - --self-vendor-ca-cert=/pki/self-vendor-ca.crt
+      - --client-cert=/pki/bridge.crt
+      - --client-key=/pki/bridge.key
+      - --veraison-url=https://verification-service:8443
+      - --veraison-ca=/veraison-pki/veraison-rootCA.crt
+      - --veraison-client-cert=/veraison-pki/veraison-client.crt
+      - --veraison-client-key=/veraison-pki/veraison-client.key
+      - --events-file=/state/events.jsonl
+    networks: [attestz, dashboard, veraison-net]
+    restart: unless-stopped
+
+  # One-shot bridge commands (profile `tools`): `docker compose run --rm bridge
+  # enroll ...`. The Makefile targets add the flags.
+  bridge:
+    <<: *bridge
+    profiles: [tools]
+    networks: [attestz, dashboard, veraison-net]
+
+  # `make pki`: writes the lab PKI into ./pki from inside the bridge image.
+  pki:
+    image: fluidstack/fs-attestz-bridge:local
+    profiles: [pki]
+    entrypoint: /opt/attestz/gen-pki.sh
+    network_mode: none
+    environment:
+      ISSUE_SANS: "${ISSUE_SANS:-}"
+    volumes:
+      - ./pki:/pki
+
+  # Package runners (profile `e2e`): each runs one attestz-device package
+  # downloaded from the dashboard (drop it in ./packages, resp. ./packages-dev),
+  # unmodified: swtpm + install.sh + the Linux fs-attestz-device it carries.
+  # `switch` is reached as sim-leaf1.lab:9339 and `device` as sim-dev1.lab:9339
+  # (also the IDevID SAN each package requests). A connect-back bundle is not
+  # run this way: it carries fs-tpm-attestor and dials the collector; use the
+  # collector's own sim (../../deploy, profile sim) for that path.
+  switch:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.switch
+    image: fluidstack/fs-attestz-switch:local
+    profiles: [e2e]
+    environment:
+      SOFT: "${SOFT:-0}"
+    volumes:
+      - ./packages:/package:ro
+      - switch-tpm:/tpmstate
+      - switch-state:/opt/fs-attestz
+    networks:
+      attestz:
+        aliases: [sim-leaf1.lab]
+    restart: unless-stopped
+
+  device:
+    image: fluidstack/fs-attestz-switch:local
+    profiles: [e2e]
+    environment:
+      SOFT: "${SOFT:-0}"
+    volumes:
+      - ./packages-dev:/package:ro
+      - device-tpm:/tpmstate
+      - device-state:/opt/fs-attestz
+    networks:
+      attestz:
+        aliases: [sim-dev1.lab]
+    restart: unless-stopped
+
+  # Stand-in switch 2 (profile `sim`): the "native" shape, where the factory
+  # (here: ./pki/vendor-ca) provisioned the IAK/IDevID and nothing is
+  # installed by us. Reached as attestz-sim.lab:9339, serial SIM0000002.
+  sim:
+    build:
+      context: ../../../../
+      dockerfile: scheme/tcg-tpm/attestz/sim/Dockerfile
+    image: fluidstack/fs-attestz-sim:local
+    profiles: [sim]
+    environment:
+      SERIAL: "${SIM_SERIAL:-SIM0000002}"
+      IDEVID_DNS: attestz-sim.lab
+      CLIENT_CA: /pki/owner-ca.crt
+    volumes:
+      - ./pki:/pki:ro
+      - sim-tpm:/tpmstate
+      - sim-state:/state
+    networks:
+      attestz:
+        aliases: [attestz-sim.lab]
+    restart: unless-stopped
+
+volumes:
+  state:        # packages.json, per-device enrollment state, events.jsonl
+  switch-tpm:
+  switch-state:
+  device-tpm:
+  device-state:
+  sim-tpm:
+  sim-state:
+
+networks:
+  attestz:
+    driver: bridge
+  veraison-net:
+    external: true
+  dashboard:
+    external: true
+    name: ${DASHBOARD_NETWORK:-bare-metal-dashboard_default}
+  # The collector's device-facing network (scheme/tcg-tpm/deploy), where it
+  # answers as collector.lab; only the worklist needs it, for onboarding.
+  tcg:
+    external: true
+    name: ${TCG_NETWORK:-tcg-tpm_tcg}

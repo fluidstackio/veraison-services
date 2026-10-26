@@ -46,6 +46,48 @@ func TierFromEAR(body []byte) string {
 	return worst
 }
 
+// JWTFromEAR returns the EAR as a compact JWS (header.payload.signature) from
+// whatever shape the verifier returned it in: a bare token, a JSON string holding
+// one, or a session/wrapper object carrying it under ear/result/token/jwt. It
+// returns "" when no signed token can be found (a decoded claim set, for
+// instance), because an unsigned EAR is worth nothing to a verifier that pins
+// Veraison's key. The token's signature is not checked here; that is the
+// consumer's job and the point of carrying it verbatim.
+func JWTFromEAR(body []byte) string {
+	b := bytes.TrimSpace(body)
+	if len(b) == 0 {
+		return ""
+	}
+	var s string
+	if b[0] == '"' && json.Unmarshal(b, &s) == nil {
+		return JWTFromEAR([]byte(s))
+	}
+	if b[0] == '{' {
+		var obj map[string]any
+		if json.Unmarshal(b, &obj) == nil {
+			for _, k := range []string{"ear", "result", "token", "jwt"} {
+				if tok, ok := obj[k].(string); ok {
+					if t := compactJWS(tok); t != "" {
+						return t
+					}
+				}
+			}
+		}
+		return ""
+	}
+	return compactJWS(string(b))
+}
+
+// compactJWS returns tok trimmed if it has the three base64url segments of a
+// compact JWS and a decodable payload, else "".
+func compactJWS(tok string) string {
+	tok = strings.TrimSpace(tok)
+	if jwtClaims(tok) == nil {
+		return ""
+	}
+	return tok
+}
+
 // earClaims returns the EAR claim set from whatever shape body arrived in.
 func earClaims(body []byte) map[string]any {
 	b := bytes.TrimSpace(body)

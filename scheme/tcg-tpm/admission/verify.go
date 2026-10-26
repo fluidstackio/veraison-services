@@ -74,6 +74,16 @@ const (
 	// DetectNodeIDClaimMismatch: the node-id asserted by the bootstrap credential
 	// does not match the node the EK is being bound to.
 	DetectNodeIDClaimMismatch DetectionKind = "node-id-claim-mismatch"
+	// DetectBootstrapEKMismatch: the bootstrap credential is bound to one TPM's
+	// EK and the device offered a different one -- the credential was moved to
+	// another box, or the box is not the one it was issued for.
+	DetectBootstrapEKMismatch DetectionKind = "bootstrap-ek-mismatch"
+	// DetectBootstrapReused: a single-use bootstrap credential that already
+	// enrolled a device (or was revoked) is being presented again.
+	DetectBootstrapReused DetectionKind = "bootstrap-credential-reused"
+	// DetectBootstrapUnbound: the collector requires EK-bound bootstrap
+	// credentials and this one carries no EK binding.
+	DetectBootstrapUnbound DetectionKind = "bootstrap-unbound"
 )
 
 // Detection is a reported channel-control event.

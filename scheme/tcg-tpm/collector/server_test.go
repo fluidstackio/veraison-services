@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"testing"
 	"time"
@@ -80,11 +81,24 @@ func mkServerCert(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey) t
 
 // mkClientCert signs a client cert carrying a node-id SAN (a bootstrap credential).
 func mkClientCert(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, nodeID string) tls.Certificate {
+	return mkClientCertEK(t, ca, caKey, nodeID, "")
+}
+
+// mkClientCertEK mints a client cert with the node-id SAN and, when ekSHA is
+// set, the ek-sha256 SAN (an EK-bound bootstrap credential, or an enrolled
+// credential). Empty ekSHA is the legacy unbound bootstrap form.
+func mkClientCertEK(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, nodeID, ekSHA string) tls.Certificate {
 	t.Helper()
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	sans, err := admission.ClientSANs(nodeID, dummyEKSHA())
-	if err != nil {
-		t.Fatal(err)
+	var sans []*url.URL
+	if ekSHA != "" {
+		var err error
+		if sans, err = admission.ClientSANs(nodeID, ekSHA); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		u, _ := url.Parse(admission.URNNodeID + nodeID)
+		sans = []*url.URL{u}
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
@@ -100,12 +114,6 @@ func mkClientCert(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, n
 		t.Fatal(err)
 	}
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
-}
-
-// dummyEKSHA is a syntactically valid EK fingerprint for the bootstrap cert SAN;
-// bootstrap certs are not pinned, so the value is never checked.
-func dummyEKSHA() string {
-	return "0000000000000000000000000000000000000000000000000000000000000000"
 }
 
 func mkEKCert(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey) string {

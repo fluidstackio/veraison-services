@@ -57,6 +57,14 @@ type collector struct {
 	// own, and the client's uploaded one). Empty disables transcript logging.
 	logDir string
 
+	// onboard issues EK-bound single-use bootstrap credentials (nil: disabled).
+	onboard *onboardConfig
+	// attestors are the attestor builds this collector ships, by architecture
+	// (hashed at startup). Offered at activate/renew, served on PathAttestBinary.
+	attestors map[string]attestorBuild
+	// requireBoundBootstrap refuses legacy (unbound) bootstrap credentials.
+	requireBoundBootstrap bool
+
 	// anchorReplace keys a node's AK anchor deterministically so a re-enrollment
 	// replaces the prior anchor rather than adding one. Requires a Veraison store
 	// configured to replace duplicates (force); off by default.
@@ -104,6 +112,7 @@ func (c *collector) handler() http.Handler {
 	mux.HandleFunc("GET "+wire.PathAttestChallenge, c.attestOnly(c.handleAttestChallenge))
 	mux.HandleFunc("POST "+wire.PathAttestEvidence, c.attestOnly(c.handleAttestEvidence))
 	mux.HandleFunc("POST "+wire.PathAttestRenew, c.attestOnly(c.handleAttestRenew))
+	mux.HandleFunc("GET "+wire.PathAttestBinary, c.attestOnly(c.handleAttestBinary))
 	return mux
 }
 
@@ -195,6 +204,24 @@ func (c *collector) handleEnrollEK(w http.ResponseWriter, r *http.Request, leaf 
 	}
 	lg.OK("verify-ek-chain", "EK cert chains to the ST TPM CA")
 	ekPub := ekCert.PublicKey
+
+	// An EK-bound bootstrap credential must name this very EK, and must not
+	// have been spent or revoked. Checked before endorsement so a moved
+	// credential is reported as what it is, not as an inventory miss.
+	offeredEK, err := admission.EKSHA256(ekPub)
+	if err != nil {
+		lg.Fail("check-bootstrap-binding", err)
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
+		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("EK public key: %v", err))
+		return
+	}
+	if err := c.checkBootstrapBinding(leaf, nodeID, offeredEK); err != nil {
+		lg.Fail("check-bootstrap-binding", err)
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
+		writeDetectionErr(w, http.StatusForbidden, err)
+		return
+	}
+	lg.OK("check-bootstrap-binding", "bootstrap credential is unbound or bound to the offered EK and unspent")
 
 	if c.ekAllowlist != nil {
 		ekSHA, err := admission.EKSHA256(ekPub)
@@ -299,6 +326,17 @@ func (c *collector) handleEnrollActivate(w http.ResponseWriter, r *http.Request,
 	}
 	lg.OK("activate-session", "activate arrived on the enroll channel the challenge was issued on")
 
+	// Re-check single use at the moment of issue: a bound credential spent by a
+	// parallel enrolment between ek and activate must not mint a second device.
+	if ekSHA, err := admission.EKSHA256(pe.ekPub); err == nil {
+		if err := c.checkBootstrapBinding(leaf, pe.nodeID, ekSHA); err != nil {
+			lg.Fail("check-bootstrap-binding", err)
+			c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
+			writeDetectionErr(w, http.StatusForbidden, err)
+			return
+		}
+	}
+
 	recovered, err := base64.StdEncoding.DecodeString(req.RecoveredSecretB64)
 	if err != nil {
 		lg.Fail("verify-recovered-secret", err)
@@ -390,13 +428,17 @@ func (c *collector) handleEnrollActivate(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	lg.OK("pin-device", "device credential recorded in the pin registry")
+	c.consumeBootstrap(leaf, pe.nodeID, ic.Entry.EKSHA256, ic.Entry.ClientCertSHA256)
 	c.finishServerLog(lg, enrolllog.OutcomeEnrolled, pe.nodeID)
 	log.Printf("enrolled %s (ek %s)", pe.nodeID, ic.Entry.EKSHA256)
 	c.record(events.Event{
 		NodeID: pe.nodeID, Phase: events.PhaseEnroll, Action: events.ActionEnrollActivate,
 		Result: events.ResultOK, Detail: "enrolled",
 	})
-	writeJSON(w, http.StatusOK, wire.CertResponse{ClientCertPEM: string(ic.CertPEM)})
+	writeJSON(w, http.StatusOK, wire.CertResponse{
+		ClientCertPEM: string(ic.CertPEM),
+		Attestor:      c.attestorOffer(pe.nodeID, req.Attestor),
+	})
 }
 
 // handleAttestChallenge: open a verifier session and hand back its nonce.
@@ -460,9 +502,11 @@ func (c *collector) handleAttestEvidence(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	tier := events.TierFromEAR(ear)
+	// The signed EAR rides on the event verbatim so the exporter can hand it to a
+	// consumer that verifies Veraison's signature itself; Tier is a convenience.
 	c.record(events.Event{
 		NodeID: b.NodeID, Phase: events.PhaseAttest, Action: events.ActionAttestEvidence,
-		Result: events.ResultOK, Tier: tier, Detail: tier,
+		Result: events.ResultOK, Tier: tier, Detail: tier, EAR: events.JWTFromEAR(ear),
 	})
 	// Record the latest endorsement for the services API before the EAR bytes are
 	// wrapped below, so the store keeps the signed EAR verbatim. Platform comes from
@@ -526,7 +570,7 @@ func (c *collector) handleAttestRenew(w http.ResponseWriter, r *http.Request, le
 		NodeID: nodeID, Phase: events.PhaseRenew, Action: events.ActionAttestRenew,
 		Result: events.ResultOK, Detail: "renewed",
 	})
-	writeJSON(w, http.StatusOK, wire.CertResponse{ClientCertPEM: string(ic.CertPEM)})
+	writeJSON(w, http.StatusOK, wire.CertResponse{Attestor: c.attestorOffer(nodeID, req.Attestor), ClientCertPEM: string(ic.CertPEM)})
 }
 
 // record appends an interaction event, if a recorder is configured.
@@ -541,7 +585,8 @@ func (c *collector) record(e events.Event) {
 func (c *collector) recordDetection(d admission.Detection) {
 	phase, action := events.PhaseAttest, events.ActionAttestEvidence
 	switch d.Kind {
-	case admission.DetectBootstrapCertInvalid, admission.DetectEKChainInvalid, admission.DetectEKNotEndorsed:
+	case admission.DetectBootstrapCertInvalid, admission.DetectEKChainInvalid, admission.DetectEKNotEndorsed,
+		admission.DetectBootstrapEKMismatch, admission.DetectBootstrapReused, admission.DetectBootstrapUnbound:
 		phase, action = events.PhaseEnroll, events.ActionEnrollEK
 	case admission.DetectCredentialActivationFailed, admission.DetectNodeIDClaimMismatch:
 		phase, action = events.PhaseEnroll, events.ActionEnrollActivate

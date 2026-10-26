@@ -62,3 +62,12 @@ CLIENT_KEY="state/client.key"
 # --- attestor binary ---------------------------------------------------------
 # The cross-compiled attestor shipped in this bundle.
 ATTESTOR_BIN="./fs-tpm-attestor"
+
+# --- schedule ----------------------------------------------------------------
+# How often the device attests after enrolment. first-boot.sh installs a
+# systemd timer or a cron.d entry (whichever the box has) running
+# `fs-tpm-attestor attest --config <this file>`, which also renews the
+# credential when it is within a day of expiry. "none" skips installation.
+ATTEST_EVERY="60m"
+# auto (detect), systemd, cron, or loop (print the command for the box's init).
+SCHEDULE_MODE="auto"

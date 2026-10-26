@@ -74,7 +74,7 @@ func TestEnrollFlow(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	keyPEM, certPEM, err := enrollFlow(ag, ts.Client(), ts.URL, "opengear-cm8100/25.11.2", enrolllog.New(enrolllog.RoleClient, "test"))
+	keyPEM, certPEM, offer, err := enrollFlow(ag, ts.Client(), ts.URL, "opengear-cm8100/25.11.2", enrolllog.New(enrolllog.RoleClient, "test"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,6 +99,13 @@ func TestEnrollFlow(t *testing.T) {
 	}
 	if gotPlatform != "opengear-cm8100/25.11.2" {
 		t.Fatalf("platform not sent to enroll/ek: %q", gotPlatform)
+	}
+	// The device described its own binary, and no offer came back from this server.
+	if gotActivate.Attestor == nil || gotActivate.Attestor.Version != Version || gotActivate.Attestor.Arch == "" {
+		t.Fatalf("attestor self-info not sent: %+v", gotActivate.Attestor)
+	}
+	if offer != nil {
+		t.Fatalf("unexpected offer %+v", offer)
 	}
 }
 
@@ -180,7 +187,7 @@ func TestFlow_SurfacesDetection(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	_, _, err := enrollFlow(ag, ts.Client(), ts.URL, "", enrolllog.New(enrolllog.RoleClient, "test"))
+	_, _, _, err := enrollFlow(ag, ts.Client(), ts.URL, "", enrolllog.New(enrolllog.RoleClient, "test"))
 	if err == nil {
 		t.Fatal("expected an error")
 	}

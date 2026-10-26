@@ -6,6 +6,8 @@ package main
 import (
 	"flag"
 	"fmt"
+	"github.com/veraison/services/scheme/tcg-tpm/admission"
+	"strings"
 	"time"
 )
 
@@ -29,6 +31,15 @@ type flags struct {
 	servicesListen  string
 	servicesCACert  string
 	endorsementFile string
+
+	bootstrapCAKey        string
+	publicURL             string
+	attestorBins          archFlags
+	packagingDir          string
+	onboardFile           string
+	onboardDefaultTTL     time.Duration
+	onboardMaxTTL         time.Duration
+	requireBoundBootstrap bool
 
 	veraisonURL        string
 	veraisonClientCert string
@@ -59,6 +70,14 @@ func parseFlags() *flags {
 	flag.StringVar(&f.servicesListen, "services-listen", "", "optional address for the services-facing endorsement API (its own listener/port); omit to disable")
 	flag.StringVar(&f.servicesCACert, "services-ca-cert", "", "CA PEM whose clients may read the services API (required with --services-listen)")
 	flag.StringVar(&f.endorsementFile, "endorsement-file", "", "optional JSON file to persist the latest-EAR store across restarts; omit to keep it in memory only")
+	flag.StringVar(&f.bootstrapCAKey, "bootstrap-ca-key", "", "bootstrap CA key PEM; enables the onboarding API (POST /v1/onboard on the services listener) that mints EK-bound single-use bootstrap credentials")
+	flag.StringVar(&f.publicURL, "public-url", "", "collector URL devices dial, rendered into onboarding bundles (required with --bootstrap-ca-key)")
+	flag.Var(&f.attestorBins, "attestor-bin", "arch=path of a cross-built fs-tpm-attestor to ship in onboarding bundles; repeatable (e.g. arm64=/opt/attestor/linux-arm64/fs-tpm-attestor)")
+	flag.StringVar(&f.packagingDir, "packaging-dir", "", "directory holding first-boot.sh and templates/fs-attestor.conf.in for onboarding bundles (required with --bootstrap-ca-key)")
+	flag.StringVar(&f.onboardFile, "onboard-file", "", "JSON file recording issued onboarding credentials and their use; omit to keep in memory only (single-use then does not survive a restart)")
+	flag.DurationVar(&f.onboardDefaultTTL, "onboard-default-validity", 24*time.Hour, "bootstrap credential lifetime when the request names none")
+	flag.DurationVar(&f.onboardMaxTTL, "onboard-max-validity", admission.MaxBoundBootstrapValidity, "longest bootstrap credential the onboarding API will issue (hard cap 168h)")
+	flag.BoolVar(&f.requireBoundBootstrap, "require-bound-bootstrap", false, "refuse enrolment with a bootstrap credential that is not EK-bound (legacy ZTP overlays)")
 	flag.StringVar(&f.veraisonURL, "veraison-url", "", "Veraison verification base URL (required)")
 	flag.StringVar(&f.veraisonClientCert, "veraison-client-cert", "", "collector's client cert to Veraison, PEM (required)")
 	flag.StringVar(&f.veraisonClientKey, "veraison-client-key", "", "collector's client key to Veraison, PEM (required)")
@@ -90,6 +109,37 @@ func (f *flags) validate() error {
 		return fmt.Errorf("one of --veraison-ca or --veraison-pin is required")
 	case f.servicesListen != "" && f.servicesCACert == "":
 		return fmt.Errorf("--services-ca-cert is required with --services-listen")
+	case f.bootstrapCAKey != "" && f.servicesListen == "":
+		return fmt.Errorf("--bootstrap-ca-key (onboarding) needs --services-listen: the API is served there")
+	case f.bootstrapCAKey != "" && (f.publicURL == "" || f.packagingDir == "" || len(f.attestorBins) == 0):
+		return fmt.Errorf("--bootstrap-ca-key (onboarding) needs --public-url, --packaging-dir and at least one --attestor-bin")
+	case f.bootstrapCAKey != "" && (f.onboardMaxTTL > admission.MaxBoundBootstrapValidity || f.onboardMaxTTL <= 0):
+		return fmt.Errorf("--onboard-max-validity must be within (0, %s]", admission.MaxBoundBootstrapValidity)
+	case f.bootstrapCAKey != "" && (f.onboardDefaultTTL <= 0 || f.onboardDefaultTTL > f.onboardMaxTTL):
+		return fmt.Errorf("--onboard-default-validity must be within (0, --onboard-max-validity]")
 	}
+	return nil
+}
+
+// archFlags collects repeated --attestor-bin arch=path pairs.
+type archFlags map[string]string
+
+func (a *archFlags) String() string {
+	var parts []string
+	for k, v := range *a {
+		parts = append(parts, k+"="+v)
+	}
+	return strings.Join(parts, ",")
+}
+
+func (a *archFlags) Set(v string) error {
+	arch, path, ok := strings.Cut(v, "=")
+	if !ok || arch == "" || path == "" {
+		return fmt.Errorf("--attestor-bin wants arch=path, got %q", v)
+	}
+	if *a == nil {
+		*a = archFlags{}
+	}
+	(*a)[arch] = path
 	return nil
 }

@@ -20,6 +20,7 @@ package main
 import (
 	"crypto/ecdsa"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -32,6 +33,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -332,11 +334,18 @@ func (s *server) handleMeasurements(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	values := make(map[string]string, len(b.PCRs))
+	for _, p := range b.PCRs {
+		values[strconv.Itoa(p.Index)] = hex.EncodeToString(p.Value)
+	}
+	corimSum := sha256.Sum256(corimCBOR)
 	if err := s.tofu.record(tofuRecord{
 		Class:       class,
 		NodeID:      pe.nodeID,
 		PCRs:        b.SortedIndices(),
 		PCRDigest:   hex.EncodeToString([]byte(q.Attest.AttestedQuoteInfo.PCRDigest)),
+		PCRValues:   values,
+		CoRIMSHA256: hex.EncodeToString(corimSum[:]),
 		BaselinedAt: time.Now().UTC(),
 	}); err != nil {
 		// Golden values are already in Veraison; failing to persist the record is a

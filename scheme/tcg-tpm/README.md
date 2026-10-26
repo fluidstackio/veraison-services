@@ -57,3 +57,16 @@ Both go in one CoRIM under the profile above:
 
 The golden PCR values come straight from the device's `tpm2_pcrread` at a
 known-good boot of the target firmware.
+
+## Switches: OpenConfig attestz
+
+Network switches that implement the OpenConfig `enrollz`/`attestz` gRPC API
+(Arista EOS 4.36.0F+ natively) attest into this same scheme through
+[`attestz/`](attestz/README.md): `fs-attestz-bridge` is the attestz "switch
+owner" that enrolls each switch (vendor IAK/IDevID chain → owner certs over the
+same TPM keys → AK anchor CoRIM) and relays nonce-bound PCR quotes converted
+to the bundle above. `fs-attestz-device` is the switch-side reference server
+for the lab and for switches without native attestz. The direction is inverted
+relative to the Opengear connect-back collector (the owner dials the switch),
+which is why it is a separate binary; the evidence, anchors and reference
+values are identical in shape.

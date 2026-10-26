@@ -7,6 +7,7 @@ toolchain go1.26.6
 require (
 	github.com/DATA-DOG/go-sqlmock v1.5.0
 	github.com/Masterminds/squirrel v1.5.4
+	github.com/ProtonMail/go-crypto v1.3.0
 	github.com/asaskevich/govalidator v0.0.0-20210307081110-f21760c49a8d
 	github.com/aws/aws-sdk-go-v2 v1.36.3
 	github.com/aws/aws-sdk-go-v2/config v1.29.9
@@ -58,7 +59,10 @@ require (
 	gopkg.in/go-jose/go-jose.v2 v2.6.3
 )
 
-require github.com/Masterminds/semver/v3 v3.4.0 // indirect
+require (
+	github.com/Masterminds/semver/v3 v3.4.0 // indirect
+	github.com/cloudflare/circl v1.6.1 // indirect
+)
 
 require (
 	filippo.io/edwards25519 v1.1.1 // indirect

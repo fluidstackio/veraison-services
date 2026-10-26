@@ -28,6 +28,8 @@ const (
 
 	ActionEnrollEK        = "enroll.ek"
 	ActionEnrollActivate  = "enroll.activate"
+	ActionEnrollOnboard   = "enroll.onboard"  // a bootstrap credential issued for a node
+	ActionEnrollAttestor  = "enroll.attestor" // the attestor binary delivered to a node
 	ActionAttestChallenge = "attest.challenge"
 	ActionAttestEvidence  = "attest.evidence"
 	ActionAttestRenew     = "attest.renew"
@@ -49,6 +51,12 @@ type Event struct {
 	// Detail is the detection kind for a rejection, or the outcome word for a
 	// success (enrolled, renewed, or the tier for an attestation).
 	Detail string `json:"detail,omitempty"`
+	// EAR is the verifier's signed attestation result for a completed attestation,
+	// as a compact JWS (the EAR JWT, verbatim); empty for every other event. Tier
+	// is derived from it here for convenience, but a consumer that pins
+	// Veraison's key verifies this token and reads the tier from it, never from
+	// Tier. See JWTFromEAR for how the token is cut out of what Veraison returns.
+	EAR string `json:"ear,omitempty"`
 }
 
 // Recorder appends events to a JSONL file (optional) and keeps the most recent in

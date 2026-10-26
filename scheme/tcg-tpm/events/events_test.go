@@ -98,3 +98,27 @@ func TestTierFromEAR(t *testing.T) {
 		}
 	}
 }
+
+func TestJWTFromEAR(t *testing.T) {
+	// A minimal compact JWS: header.payload.signature with a decodable payload.
+	tok := "eyJhbGciOiJFUzI1NiJ9.eyJlYXIuc3RhdHVzIjoiYWZmaXJtaW5nIn0.c2ln"
+	for name, in := range map[string]string{
+		"bare":            tok,
+		"json string":     `"` + tok + `"`,
+		"session wrapper": `{"status":"complete","result":"` + tok + `"}`,
+		"ear key":         `{"ear":"` + tok + `"}`,
+	} {
+		if got := JWTFromEAR([]byte(in)); got != tok {
+			t.Errorf("%s: got %q", name, got)
+		}
+	}
+	for name, in := range map[string]string{
+		"decoded claims": `{"ear.status":"affirming"}`,
+		"empty":          "",
+		"two segments":   "a.b",
+	} {
+		if got := JWTFromEAR([]byte(in)); got != "" {
+			t.Errorf("%s: got %q, want empty", name, got)
+		}
+	}
+}

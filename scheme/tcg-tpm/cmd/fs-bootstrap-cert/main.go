@@ -18,16 +18,10 @@ package main
 
 import (
 	"crypto"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/pem"
 	"flag"
 	"fmt"
-	"math/big"
-	"net/url"
 	"os"
 	"time"
 
@@ -46,7 +40,8 @@ func run() error {
 		caCertPath = flag.String("ca-cert", "", "bootstrap CA certificate, PEM (required)")
 		caKeyPath  = flag.String("ca-key", "", "bootstrap CA private key, PEM PKCS#8/EC (required)")
 		nodeID     = flag.String("node-id", "", "device identity; becomes the node-id SAN and CN (required)")
-		days       = flag.Int("days", 30, "bootstrap certificate validity in days (keep short; it is renewable)")
+		days       = flag.Int("days", 30, "bootstrap certificate validity in days (keep short; it is renewable); capped at 7 with --ek-sha256")
+		ekSHA256   = flag.String("ek-sha256", "", "bind the credential to this TPM EK (hex sha-256 of the EK public key): single-use, max 7 days")
 		outCert    = flag.String("out-cert", "", "output path for the bootstrap cert PEM (default bootstrap-<node>.crt)")
 		outKey     = flag.String("out-key", "", "output path for the bootstrap key PEM (default bootstrap-<node>.key)")
 	)
@@ -71,10 +66,14 @@ func run() error {
 		return fmt.Errorf("CA key: %w", err)
 	}
 
-	certPEM, keyPEM, cert, err := mintBootstrapCert(caCert, caKey, *nodeID, time.Duration(*days)*24*time.Hour)
+	bs, err := admission.MintBootstrap(admission.BootstrapParams{
+		NodeID: *nodeID, EKSHA256: *ekSHA256, Validity: time.Duration(*days) * 24 * time.Hour,
+		CACert: caCert, CAKey: caKey,
+	})
 	if err != nil {
 		return err
 	}
+	certPEM, keyPEM, cert := bs.CertPEM, bs.KeyPEM, bs.Cert
 
 	if err := os.WriteFile(*outCert, certPEM, 0o644); err != nil {
 		return fmt.Errorf("writing cert: %w", err)
@@ -88,69 +87,24 @@ func run() error {
 	fmt.Printf("  key:      %s (device-only; do not retain centrally)\n", *outKey)
 	fmt.Printf("  not after:%s\n", cert.NotAfter.UTC().Format(time.RFC3339))
 	fmt.Printf("  node SAN: %s%s\n", admission.URNNodeID, *nodeID)
+	if *ekSHA256 != "" {
+		fmt.Printf("  ek SAN:   %s%s (single-use, EK-bound)\n", admission.URNEKSHA256, *ekSHA256)
+		fmt.Printf("  sha256:   %s\n", bs.SHA256)
+	}
 	return nil
 }
 
-// mintBootstrapCert generates a device key and signs a bootstrap client cert
-// with caKey. The cert carries only the node-id URI SAN -- it is not EK-bound --
-// and is client-auth only. The node-id SAN uses the same prefix admission reads
-// (admission.URNNodeID / admission.NodeIDFromCert), so the collector can extract
-// the node identity, but no ek-sha256 SAN is present.
+// mintBootstrapCert is the unbound form, kept for the tests and any caller of
+// the old signature; new code uses admission.MintBootstrap directly.
 func mintBootstrapCert(caCert *x509.Certificate, caKey crypto.Signer, nodeID string, validity time.Duration) (certPEM, keyPEM []byte, cert *x509.Certificate, err error) {
-	if caCert == nil || caKey == nil {
-		return nil, nil, nil, fmt.Errorf("bootstrap CA cert and key are required")
-	}
-	if nodeID == "" {
-		return nil, nil, nil, fmt.Errorf("node id is required")
-	}
 	if validity == 0 {
 		validity = 30 * 24 * time.Hour
 	}
-
-	// Only the node-id SAN -- no EK binding. Built here (not via admission.ClientSANs,
-	// which is EK-bound), matching the prefix admission.NodeIDFromCert reads.
-	nodeURI, err := url.Parse(admission.URNNodeID + nodeID)
+	bs, err := admission.MintBootstrap(admission.BootstrapParams{NodeID: nodeID, Validity: validity, CACert: caCert, CAKey: caKey})
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("building node-id SAN: %w", err)
+		return nil, nil, nil, err
 	}
-
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("generating device key: %w", err)
-	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("generating serial: %w", err)
-	}
-
-	now := time.Now()
-	tmpl := &x509.Certificate{
-		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: nodeID},
-		NotBefore:             now.Add(-time.Minute),
-		NotAfter:              now.Add(validity),
-		KeyUsage:              x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-		BasicConstraintsValid: true,
-		IsCA:                  false,
-		URIs:                  []*url.URL{nodeURI},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, key.Public(), caKey)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("signing bootstrap certificate: %w", err)
-	}
-	cert, err = x509.ParseCertificate(der)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("parsing minted certificate: %w", err)
-	}
-
-	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("marshalling device key: %w", err)
-	}
-	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
-	return certPEM, keyPEM, cert, nil
+	return bs.CertPEM, bs.KeyPEM, bs.Cert, nil
 }
 
 func loadCert(path string) (*x509.Certificate, error) {

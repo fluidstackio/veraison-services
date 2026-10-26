@@ -30,6 +30,9 @@ const (
 	PathAttestEvidence = "/v1/attest/evidence"
 	// PathAttestRenew re-signs a per-device cert from a new CSR, no EK needed.
 	PathAttestRenew = "/v1/attest/renew"
+	// PathAttestBinary serves the attestor build for the device's architecture
+	// (query QueryArch) over the per-device credential. GET.
+	PathAttestBinary = "/v1/attest/binary"
 	// PathEnrollLog uploads the device's signed enrollment transcript once
 	// enrollment completes. "For now" the collector is the upload target; the
 	// device may be pointed at any location instead.
@@ -83,6 +86,30 @@ type EnrollActivateRequest struct {
 	RecoveredSecretB64 string `json:"recovered_secret_b64"`
 	// CSRPEM is the device-generated CSR; the collector signs it and sets the SANs.
 	CSRPEM string `json:"csr_pem"`
+	// Attestor describes the binary the device is running, so the collector
+	// can say whether the build it ships for this architecture differs.
+	Attestor *AttestorInfo `json:"attestor,omitempty"`
+}
+
+// AttestorInfo is what a device reports about its own attestor binary.
+type AttestorInfo struct {
+	Version string `json:"version"`
+	Arch    string `json:"arch"`             // runtime.GOARCH
+	SHA256  string `json:"sha256,omitempty"` // of the running executable
+}
+
+// AttestorOffer rides in CertResponse: the attestor build the collector holds
+// for the device's architecture, and whether the device needs it. Required is
+// true when the device's reported binary differs (by sha-256) from the
+// collector's, or when the device reported none. The device fetches it from
+// PathAttestBinary with the credential it was just issued.
+type AttestorOffer struct {
+	Version  string `json:"version"`
+	Arch     string `json:"arch"`
+	SHA256   string `json:"sha256"`
+	Size     int64  `json:"size"`
+	Required bool   `json:"required"`
+	Path     string `json:"path"` // PathAttestBinary + "?arch=..."
 }
 
 // EnrollLogUpload is the body of POST /v1/enroll/log: the device's signed
@@ -103,12 +130,17 @@ type EnrollLogResponse struct {
 type RenewRequest struct {
 	// CSRPEM is a fresh device-generated CSR for the replacement credential.
 	CSRPEM string `json:"csr_pem"`
+	// Attestor, as on activate, lets a renewal carry a binary update offer.
+	Attestor *AttestorInfo `json:"attestor,omitempty"`
 }
 
 // CertResponse returns a newly signed per-device client certificate (shared by the
 // activate and renew endpoints).
 type CertResponse struct {
 	ClientCertPEM string `json:"client_cert_pem"`
+	// Attestor is set when the collector ships an attestor build for the
+	// device's architecture; see AttestorOffer.Required.
+	Attestor *AttestorOffer `json:"attestor,omitempty"`
 }
 
 // ChallengeResponse is the body of GET /v1/attest/challenge.
@@ -171,3 +203,12 @@ type BaselineResponse struct {
 	PCRs        []int  `json:"pcrs"`
 	Provisioned bool   `json:"provisioned"`
 }
+
+// AttestorVersion is the version string the attestor stamps into its evidence
+// and reports at enrolment. It lives here, not in the attestor, so the
+// collector built from the same tree knows the version of the binaries it
+// ships (deploy/Dockerfile.collector builds both).
+const AttestorVersion = "fs-tpm-attestor/0.2.0"
+
+// QueryArch is the query parameter selecting the attestor build on PathAttestBinary.
+const QueryArch = "arch"

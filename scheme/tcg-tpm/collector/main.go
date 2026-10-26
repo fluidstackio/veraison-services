@@ -26,10 +26,12 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/veraison/services/scheme/tcg-tpm/admission"
 	"github.com/veraison/services/scheme/tcg-tpm/events"
+	"github.com/veraison/services/scheme/tcg-tpm/wire"
 )
 
 func main() {
@@ -125,6 +127,52 @@ func run() error {
 		}
 	}
 
+	attestors, err := loadAttestorBuilds(f.attestorBins)
+	if err != nil {
+		return err
+	}
+	if len(attestors) > 0 {
+		log.Printf("attestor builds (%s) for delivery at enrolment: %v", wireAttestorVersion(), archList(f.attestorBins))
+	}
+
+	var onboard *onboardConfig
+	if f.bootstrapCAKey != "" {
+		bootCA, err := loadCert(f.bootstrapCACert)
+		if err != nil {
+			return fmt.Errorf("bootstrap CA cert: %w", err)
+		}
+		bootKey, err := loadSigner(f.bootstrapCAKey)
+		if err != nil {
+			return fmt.Errorf("bootstrap CA key: %w", err)
+		}
+		store, err := newOnboardStore(f.onboardFile)
+		if err != nil {
+			return err
+		}
+		for _, rel := range []string{"first-boot.sh", "templates/fs-attestor.conf.in"} {
+			if _, err := os.Stat(filepath.Join(f.packagingDir, rel)); err != nil {
+				return fmt.Errorf("--packaging-dir: %w", err)
+			}
+		}
+		leaf, err := x509.ParseCertificate(serverCert.Certificate[0])
+		if err != nil {
+			return err
+		}
+		onboard = &onboardConfig{
+			caCert: bootCA, caKey: bootKey, store: store, publicURL: f.publicURL,
+			serverPin: admission.SPKISHA256(leaf), attestorBins: f.attestorBins,
+			packagingDir: f.packagingDir, defaultTTL: f.onboardDefaultTTL, maxTTL: f.onboardMaxTTL,
+		}
+		log.Printf("onboarding API enabled: bundles dial %s (server pin %s…), attestor builds: %v",
+			f.publicURL, onboard.serverPin[:12], archList(f.attestorBins))
+		if f.onboardFile == "" {
+			log.Printf("WARNING: --onboard-file not set; single-use tracking of bootstrap credentials is lost on restart")
+		}
+	}
+	if !f.requireBoundBootstrap {
+		log.Printf("WARNING: --require-bound-bootstrap not set; unbound (legacy) bootstrap credentials are accepted")
+	}
+
 	c := &collector{
 		enrollmentCA:  enrollCA,
 		enrollmentKey: enrollKey,
@@ -144,6 +192,10 @@ func run() error {
 		servicesPool:  servicesPool,
 		logDir:        f.enrollLogDir,
 		anchorReplace: f.anchorReplace,
+		onboard:       onboard,
+		attestors:     attestors,
+
+		requireBoundBootstrap: f.requireBoundBootstrap,
 	}
 	c.verifier = admission.NewVerifier(reg, func(d admission.Detection) {
 		log.Printf("DETECTION %s", d.Error())
@@ -260,3 +312,5 @@ func loadAllowlist(path string) (map[string]bool, error) {
 	}
 	return m, sc.Err()
 }
+
+func wireAttestorVersion() string { return wire.AttestorVersion }

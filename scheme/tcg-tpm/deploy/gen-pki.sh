@@ -39,6 +39,9 @@ else
     echo "         deployment first, or drop its rootCA at $PKI/veraison-rootCA.crt." >&2
 fi
 
+echo "==> generating the services CA + an operator client credential (onboarding / endorsement API)"
+"$HERE/gen-services-pki.sh"
+
 echo "==> deriving the device sim PKI (./pki/sim)"
 "$HERE/gen-sim-pki.sh"
 
