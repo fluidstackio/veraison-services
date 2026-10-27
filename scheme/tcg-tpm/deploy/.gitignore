@@ -1,2 +1,5 @@
 # Generated lab PKI (keys, certs). Never commit.
 pki/
+push-dash-cron.log
+launchd.out.log
+launchd.err.log
