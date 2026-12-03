@@ -1,0 +1,27 @@
+# Build context is the repository root (see docker-compose.yml).
+FROM golang:1.26-bookworm AS build
+WORKDIR /src
+# Prime the module cache from the manifests first so a source-only change does not
+# re-download the dependency graph.
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -o /out/fs-tpm-collector ./scheme/tcg-tpm/collector
+# Device attestor builds the onboarding API ships in bring-up bundles, one per
+# device architecture (CM8100 is arm64; x86 servers amd64). Static, stripped.
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" \
+      -o /out/attestor/linux-arm64/fs-tpm-attestor ./scheme/tcg-tpm/attestor \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+      -o /out/attestor/linux-amd64/fs-tpm-attestor ./scheme/tcg-tpm/attestor
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/fs-tpm-collector /usr/local/bin/fs-tpm-collector
+COPY --from=build /out/attestor /opt/attestor
+# first-boot.sh + the config template: the bundle builder renders from these,
+# so an API bundle and a package-device.sh bundle are the same on the device.
+COPY scheme/tcg-tpm/packaging /opt/packaging
+EXPOSE 9443
+ENTRYPOINT ["/usr/local/bin/fs-tpm-collector"]

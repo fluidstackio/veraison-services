@@ -1,0 +1,23 @@
+# fs-rim-ingest: the CoRIM ingester, and the image the docker sandbox runs the
+# extraction stage in. Build context is the repository root:
+#
+#   docker build -f ingest/deploy/Dockerfile.ingest -t fluidstack/fs-rim-ingest:local .
+#
+# libarchive-tools provides bsdtar, which reads self-extracting vendor packages
+# (Dell DUP .EXE) as archives; nothing in a package is ever executed. The image
+# runs as nobody; the sandbox adds --network none, --read-only, --cap-drop ALL
+# and resource limits on top.
+FROM golang:1.26-bookworm AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -o /out/fs-rim-ingest ./ingest/cmd/fs-rim-ingest
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libarchive-tools \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/fs-rim-ingest /usr/local/bin/fs-rim-ingest
+USER 65534:65534
+ENTRYPOINT ["/usr/local/bin/fs-rim-ingest"]

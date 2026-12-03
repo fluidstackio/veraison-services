@@ -44,6 +44,7 @@ plugin:
 store:
   dbms: sqlite
   dsn: stores/vts/store.sql
+  force: true  # local lab: re-enrolling a node replaces its AK anchor (stable tag ID)
 po-store:
   backend: sql
   sql:
@@ -53,7 +54,5 @@ po-store:
 po-agent:
     backend: opa
 auth:
-  backend: keycloak
-  host: keycloak-service
-  port: ${KEYCLOAK_PORT}
+  backend: none  # local lab: the tcg-tpm collector relays over mTLS, no bearer token
 # vim: set ft=yaml:

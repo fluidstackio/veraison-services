@@ -1,0 +1,16 @@
+# A stand-in "switch" that runs a package exactly as downloaded from the
+# dashboard: swtpm holds the IAK, install.sh from the package installs
+# fs-attestz-device, obtains its certificates from the bridge's issuance API
+# and serves enrollz/attestz. Nothing is built here; the binary comes from the
+# package, so this exercises the Linux build the package carries.
+# Build context is this directory's parent (attestz/).
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       swtpm swtpm-tools tpm2-tools openssl ca-certificates bash \
+    && rm -rf /var/lib/apt/lists/*
+COPY sim/tpm-up.sh deploy/switch-entrypoint.sh /sim/
+RUN chmod +x /sim/switch-entrypoint.sh
+VOLUME ["/tpmstate", "/opt/fs-attestz"]
+EXPOSE 9339
+ENTRYPOINT ["/sim/switch-entrypoint.sh"]

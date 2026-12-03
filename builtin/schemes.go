@@ -15,6 +15,8 @@ import (
 	scheme6 "github.com/veraison/services/scheme/psa-iot"
 	scheme2 "github.com/veraison/services/scheme/riot"
 	scheme7 "github.com/veraison/services/scheme/sevsnp"
+	scheme11 "github.com/veraison/services/scheme/spdm"
+	scheme12 "github.com/veraison/services/scheme/tcg-tpm"
 	scheme4 "github.com/veraison/services/scheme/tpm-enacttrust"
 )
 
@@ -27,6 +29,8 @@ var plugins = []plugin.IPluggable{
 	handler.MustNewSchemeImplementationWrapper(scheme6.Descriptor, scheme6.NewImplementation()),
 	handler.MustNewSchemeImplementationWrapper(scheme7.Descriptor, scheme7.NewImplementation()),
 	handler.MustNewSchemeImplementationWrapper(scheme10.Descriptor, scheme10.NewImplementation()),
+	handler.MustNewSchemeImplementationWrapper(scheme11.Descriptor, scheme11.NewImplementation()),
+	handler.MustNewSchemeImplementationWrapper(scheme12.Descriptor, scheme12.NewImplementation()),
 	&scheme8.CoservProxyHandler{},
 	&scheme9.CoservProxyHandler{},
 }

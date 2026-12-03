@@ -1,0 +1,8 @@
+# Stub generator for `make gen` / `make gen-python`: protoc plus the Go toolchain
+# (gen.sh builds the pinned protoc-gen-go* from go.mod) and grpcio-tools.
+# The repository is bind-mounted at run time; nothing is copied in.
+FROM golang:1.26-bookworm
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends protobuf-compiler python3 python3-pip \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir --break-system-packages grpcio-tools

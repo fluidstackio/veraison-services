@@ -1,0 +1,73 @@
+# fs-attestor.conf -- per-device attestor configuration (the ZTP config overlay).
+#
+# Rendered by package-device.sh for node @NODE_ID@. This is a shell-sourceable
+# env file: first-boot.sh `source`s it and passes these values to the attestor's
+# provision and enroll subcommands. It carries NO TPM-held private key -- the
+# device's client key is generated on the device at enroll time and never leaves
+# it. The only on-disk secret in this bundle is the bootstrap key, kept 0600.
+#
+# Paths are relative to the bundle root (first-boot.sh cd's there before use).
+
+# --- identity ----------------------------------------------------------------
+# Stable device identity (foundry node-id / chassis serial). Must match the
+# node-id SAN in the bootstrap cert and the identity the AK anchor is
+# provisioned against.
+NODE_ID="@NODE_ID@"
+
+# Platform / firmware class, e.g. opengear-cm8100/25.11.2. Rides in the enroll
+# request so the collector/foundry can select the right reference-value class.
+PLATFORM="@PLATFORM@"
+
+# --- collector (connect-back target) -----------------------------------------
+# Collector base URL the device dials out to over mTLS.
+COLLECTOR_URL="@COLLECTOR_URL@"
+
+# Pinned collector server SPKI, hex sha-256 (64 hex chars). The device pins this
+# instead of trusting a CA; survives server leaf rotation (protocol §9.2).
+SERVER_PIN="@SERVER_PIN@"
+
+# --- bootstrap credential (ZTP enrollment channel) ---------------------------
+# Per-device bootstrap cert + key (bootstrap CA, accepted only on /v1/enroll/).
+# Produced by cmd/fs-bootstrap-cert and staged into this bundle. Bearer
+# credential, not TPM-bound: opens the enroll channel and nothing more.
+BOOTSTRAP_CERT="bootstrap/bootstrap.crt"
+BOOTSTRAP_KEY="bootstrap/bootstrap.key"
+
+# --- TPM handles / paths -----------------------------------------------------
+# TPM device for tpm2-tools (-T).
+TPM="device:/dev/tpmrm0"
+
+# EK context: persistent handle (or context file) used for credential
+# activation at enroll. CM8100 default persistent EK handle.
+EK_CTX="0x81010001"
+
+# AK context: the persistent handle the AK is evicted to at provision, so the
+# device survives reboots without re-creating the key. Signs quotes.
+AK_CTX="0x81010002"
+
+# EK certificate path. `provision` extracts the device EK cert from the TPM/NV
+# to this path; `enroll` then presents it so the collector can chain it to the
+# ST TPM CA. If you pre-stage an EK cert (packager --ek-cert), it lands here.
+EK_CERT="ek/ek.crt"
+
+# PCR selection to quote, as bank:csv.
+PCRS="sha256:0,1,4,15"
+
+# --- issued per-device credential (written on the device at enroll) ----------
+# Where enroll writes the device-held client key + the issued EK-bound cert used
+# for routine attestation. The key is generated on the device.
+CLIENT_CERT="state/client.crt"
+CLIENT_KEY="state/client.key"
+
+# --- attestor binary ---------------------------------------------------------
+# The cross-compiled attestor shipped in this bundle.
+ATTESTOR_BIN="./fs-tpm-attestor"
+
+# --- schedule ----------------------------------------------------------------
+# How often the device attests after enrolment. first-boot.sh installs a
+# systemd timer or a cron.d entry (whichever the box has) running
+# `fs-tpm-attestor attest --config <this file>`, which also renews the
+# credential when it is within a day of expiry. "none" skips installation.
+ATTEST_EVERY="60m"
+# auto (detect), systemd, cron, or loop (print the command for the box's init).
+SCHEDULE_MODE="auto"
