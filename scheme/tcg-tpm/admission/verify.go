@@ -101,6 +101,19 @@ const (
 	// DetectSPDMNonceMismatch: an SPDM evidence bundle carries a nonce other
 	// than the one its verifier session issued.
 	DetectSPDMNonceMismatch DetectionKind = "spdm-nonce-mismatch"
+
+	// SPIRE node attestation detections; see docs/node-bundle-and-spire.md.
+
+	// DetectSPIRENodeMismatch: evidence relayed for a SPIRE challenge names a
+	// node other than the one the challenge was issued for.
+	DetectSPIRENodeMismatch DetectionKind = "spire-node-mismatch"
+	// DetectSPIRENonceMismatch: the quote relayed for a SPIRE challenge is not
+	// over the challenge's session nonce.
+	DetectSPIRENonceMismatch DetectionKind = "spire-nonce-mismatch"
+	// DetectSPIREAKMismatch: the AK offered for a SPIRE challenge is not the AK
+	// pinned for the node at enrollment (the one credential activation bound to
+	// its EK), or the quote does not verify under it.
+	DetectSPIREAKMismatch DetectionKind = "spire-ak-mismatch"
 )
 
 // Detection is a reported channel-control event.

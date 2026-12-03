@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/veraison/services/scheme/tcg-tpm/admission"
+	"github.com/veraison/services/scheme/tcg-tpm/wire"
 )
 
 // endorsementRecord is the latest attestation outcome kept for a device so other
@@ -211,6 +212,9 @@ func (c *collector) servicesHandler() http.Handler {
 	mux.HandleFunc("POST /v1/onboard", c.servicesOnly(c.handleOnboard))
 	mux.HandleFunc("GET /v1/onboard", c.servicesOnly(c.handleOnboardList))
 	mux.HandleFunc("DELETE /v1/onboard/{fp}", c.servicesOnly(c.handleOnboardRevoke))
+	// SPIRE node attestation: the SPIRE server's veraison plugin, for an agent.
+	mux.HandleFunc("POST "+wire.PathSPIREChallenge, c.servicesOnly(c.handleSPIREChallenge))
+	mux.HandleFunc("POST "+wire.PathSPIREEvidence, c.servicesOnly(c.handleSPIREEvidence))
 	return mux
 }
 

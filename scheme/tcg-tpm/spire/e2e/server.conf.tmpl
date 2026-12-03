@@ -1,0 +1,35 @@
+server {
+  bind_address = "0.0.0.0"
+  bind_port = "8081"
+  trust_domain = "fluidsec"
+  data_dir = "/run/spire/data"
+  log_level = "DEBUG"
+  ca_ttl = "24h"
+  default_x509_svid_ttl = "1h"
+  # Short agent SVIDs, so the harness sees the agent reattest.
+  agent_ttl = "1m"
+}
+
+plugins {
+  DataStore "sql" {
+    plugin_data {
+      database_type = "sqlite3"
+      connection_string = "/run/spire/data/datastore.sqlite3"
+    }
+  }
+  KeyManager "memory" {
+    plugin_data {}
+  }
+  NodeAttestor "veraison" {
+    plugin_cmd = "/e2e/bin/veraison-server"
+    plugin_data {
+      collector_url = "https://collector.e2e:9445"
+      collector_pins = ["@COLLECTOR_PIN@"]
+      services_cert = "/e2e/state/pki/spire-services.crt"
+      services_key = "/e2e/state/pki/spire-services.key"
+      enrollment_ca = "/e2e/state/pki/enrollment-ca.crt"
+      min_tier = "affirming"
+      ear_key = "@EAR_KEY@"
+    }
+  }
+}

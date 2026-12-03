@@ -215,6 +215,10 @@ func run() error {
 		log.Printf("DETECTION %s", d.Error())
 		c.recordDetection(d, true)
 	})
+	c.spireVerifier = admission.NewVerifier(reg, func(d admission.Detection) {
+		log.Printf("DETECTION %s", d.Error())
+		c.recordSPIREDetection(d)
+	})
 
 	// Accept client certs chaining to either the bootstrap or the enrollment CA;
 	// per-route middleware decides which tier is allowed where.
