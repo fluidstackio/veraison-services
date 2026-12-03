@@ -90,27 +90,55 @@ func TestCreateAKArgs(t *testing.T) {
 	assert.NotContains(t, got, "-P")
 }
 
-func TestDERToCertPEM(t *testing.T) {
+func TestCertPEM(t *testing.T) {
 	der := selfSignedDER(t)
 
 	// DER in, PEM CERTIFICATE out.
-	out, err := derToCertPEM(der)
+	out, err := certPEM(der)
 	require.NoError(t, err)
 	block, _ := pem.Decode(out)
 	require.NotNil(t, block)
 	assert.Equal(t, "CERTIFICATE", block.Type)
 
-	// Already-PEM passes through unchanged.
-	out2, err := derToCertPEM(out)
+	// PEM passes through unchanged.
+	out2, err := certPEM(out)
 	require.NoError(t, err)
 	assert.Equal(t, out, out2)
 
-	// Garbage that is neither PEM nor a valid cert is rejected.
-	_, err = derToCertPEM([]byte("not a cert"))
+	_, err = certPEM([]byte("not a cert"))
 	assert.Error(t, err)
 }
 
-func selfSignedDER(t *testing.T) []byte {
+// Regression: any PEM block was passed through as the EK certificate unchecked,
+// so a key or a corrupt cert reached the collector.
+func TestCertPEM_RejectsNonCertificatePEM(t *testing.T) {
+	_, err := certPEM(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte{1}}))
+	assert.ErrorContains(t, err, "not CERTIFICATE")
+	_, err = certPEM(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("junk")}))
+	assert.Error(t, err)
+	two := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: selfSignedDER(t)})
+	_, err = certPEM(append(two, two...))
+	assert.ErrorContains(t, err, "more than one")
+}
+
+// Regression: a malformed or empty credential-activation blob was concatenated
+// into the tpm2_activatecredential file unchecked.
+func TestCredentialFile(t *testing.T) {
+	cred := []byte{0, 3, 'a', 'b', 'c'}
+	sec := []byte{0, 2, 'x', 'y'}
+	f, err := credentialFile(cred, sec)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0xBA, 0xDC, 0xC0, 0xDE, 0, 0, 0, 1, 0, 3, 'a', 'b', 'c', 0, 2, 'x', 'y'}, f)
+
+	for _, bad := range [][2][]byte{
+		{nil, sec}, {cred, nil}, {{0, 0}, sec}, {{0, 9, 1}, sec}, {cred, append(sec, 0)},
+	} {
+		_, err := credentialFile(bad[0], bad[1])
+		assert.Error(t, err, "%x %x accepted", bad[0], bad[1])
+	}
+}
+
+func selfSignedDER(t testing.TB) []byte {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)

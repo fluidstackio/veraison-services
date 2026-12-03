@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -37,13 +38,13 @@ func runEnroll(args []string) error {
 	bootstrapCert := fs.String("bootstrap-cert", "", "bootstrap/IDevID client cert PEM (required)")
 	bootstrapKey := fs.String("bootstrap-key", "", "bootstrap/IDevID client key PEM (required)")
 	ekCert := fs.String("ek-cert", "", "device EK certificate, PEM or DER (required)")
-	ekCtx := fs.String("ek-ctx", "0x81010001", "EK context file or persistent handle for credential activation")
+	ekCtx := fs.String("ek-ctx", defaultEKCtx, "EK context file or persistent handle for credential activation")
 	platform := fs.String("platform", "", "device platform / firmware class, e.g. opengear-cm8100/25.11.2 (optional)")
 	outKey := fs.String("out-key", "client.key", "where to write the issued client private key")
 	outCert := fs.String("out-cert", "client.crt", "where to write the issued client certificate")
 	enrollLog := fs.String("enroll-log", "enroll-log.json", "where to write the signed enrollment transcript")
 	logUploadURL := fs.String("log-upload-url", "", "where to upload the signed enrollment transcript (default: the collector); \"none\" to skip")
-	attestorOut := fs.String("attestor-out", "", "where to write an attestor build the collector delivers (default: <this executable>.new)")
+	attestorOut := fs.String("attestor-out", "", "where to write an attestor build the collector delivers (default: <this executable>.new; ignored with --install-attestor)")
 	installAttestor := fs.Bool("install-attestor", false, "replace this executable with the delivered build (atomic rename) instead of leaving it beside it")
 	noFetch := fs.Bool("no-fetch-attestor", false, "ignore an attestor offer from the collector")
 	_ = fs.Parse(args)
@@ -52,6 +53,10 @@ func runEnroll(args []string) error {
 		return fmt.Errorf("--bootstrap-cert, --bootstrap-key and --ek-cert are required")
 	}
 	if err := cc.check(); err != nil {
+		return err
+	}
+	logTarget, err := uploadTarget(*logUploadURL, cc.collector)
+	if err != nil {
 		return err
 	}
 	httpc, err := dialer(*bootstrapCert, *bootstrapKey, cc.serverCA, cc.serverPin)
@@ -66,20 +71,23 @@ func runEnroll(args []string) error {
 	lg.Identify("", *platform, "")
 
 	keyPEM, certPEM, offer, err := enrollFlow(ag, httpc, cc.collector, *platform, lg)
+	if err == nil {
+		err = writeCredential(*outKey, keyPEM, *outCert, certPEM)
+		if err != nil {
+			err = lg.Fail("write-credential", err)
+		}
+	}
 	if err != nil {
 		if werr := enrolllog.WriteUnsigned(*enrollLog, lg.Finalize(enrolllog.OutcomeFailed)); werr != nil {
 			fmt.Fprintf(os.Stderr, "warning: writing enrollment log: %v\n", werr)
 		}
 		return err
 	}
-	if err := writeFiles(*outKey, keyPEM, *outCert, certPEM); err != nil {
-		return err
-	}
 	fmt.Fprintf(os.Stderr, "enrolled; wrote %s and %s\n", *outCert, *outKey)
 
-	// The AK is established and we hold a per-device credential: if the collector
-	// ships a different attestor for this architecture, fetch it with that
-	// credential now, so the box attests with the build the collector expects.
+	// With the per-device credential in hand, fetch the collector's attestor
+	// build if it differs from this one, so the box attests with the build the
+	// collector expects.
 	if offer != nil && offer.Required && !*noFetch {
 		devc, err := dialer(*outCert, *outKey, cc.serverCA, cc.serverPin)
 		if err != nil {
@@ -87,33 +95,35 @@ func runEnroll(args []string) error {
 		} else if path, err := fetchAttestor(devc, cc.collector, offer, *attestorOut, *installAttestor); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: attestor delivery failed: %v\n", err)
 		} else if *installAttestor {
-			fmt.Fprintf(os.Stderr, "attestor %s/%s installed at %s (was %s)\n", offer.Version, offer.Arch, path, Version)
+			fmt.Fprintf(os.Stderr, "attestor %q installed at %s (was %s)\n", offer.Version, path, Version)
 		} else {
-			fmt.Fprintf(os.Stderr, "attestor %s/%s written to %s; install it over this executable to use it\n", offer.Version, offer.Arch, path)
+			fmt.Fprintf(os.Stderr, "attestor %q written to %s; install it over this executable to use it\n", offer.Version, path)
 		}
 	} else if offer != nil {
-		fmt.Fprintf(os.Stderr, "attestor is current (%s/%s)\n", offer.Version, offer.Arch)
+		fmt.Fprintf(os.Stderr, "attestor is current (%q)\n", offer.Version)
 	}
 
 	// Seal the transcript with the key the device just enrolled, carrying the issued
 	// cert so the collector can verify it. Then persist and upload it.
-	if err := sealAndShipEnrollLog(lg, keyPEM, certPEM, *enrollLog, uploadTarget(*logUploadURL, cc.collector), httpc); err != nil {
+	if err := sealAndShipEnrollLog(lg, keyPEM, certPEM, *enrollLog, logTarget, httpc); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: enrollment succeeded but logging failed: %v\n", err)
 	}
 	return nil
 }
 
-// uploadTarget resolves where the signed transcript is sent: an explicit URL, the
-// literal "none" to skip, or (default) the collector's log endpoint.
-func uploadTarget(flagVal, collector string) string {
+// uploadTarget resolves where the signed transcript is sent: an explicit https
+// URL, the literal "none" to skip, or (default) the collector's log endpoint.
+func uploadTarget(flagVal, collector string) (string, error) {
 	switch flagVal {
 	case "none":
-		return ""
+		return "", nil
 	case "":
-		return collector + wire.PathEnrollLog
-	default:
-		return flagVal
+		return collector + wire.PathEnrollLog, nil
 	}
+	if _, err := checkHTTPSURL(flagVal); err != nil {
+		return "", fmt.Errorf("--log-upload-url: %w", err)
+	}
+	return flagVal, nil
 }
 
 // sealAndShipEnrollLog signs the finished transcript with the enrolled key, writes
@@ -123,8 +133,9 @@ func sealAndShipEnrollLog(lg *enrolllog.Log, keyPEM, certPEM []byte, logPath, up
 	if err != nil {
 		return fmt.Errorf("parsing enrolled key to sign log: %w", err)
 	}
-	nodeID, _ := nodeIDFromCertPEM(certPEM) // best-effort identity for the record
-	lg.Identify(nodeID, "", "")
+	if nodeID, err := nodeIDFromCertPEM(certPEM); err == nil {
+		lg.Identify(nodeID, "", "")
+	}
 
 	sealed, err := enrolllog.Seal(lg.Finalize(enrolllog.OutcomeEnrolled), key, certPEM, "device-client-key")
 	if err != nil {
@@ -176,6 +187,9 @@ func runAttest(args []string) error {
 		}
 		if *every <= 0 {
 			return round()
+		}
+		if *every < time.Minute {
+			return fmt.Errorf("--every %s is under the 1m minimum", *every)
 		}
 		ctx, cancel := loopContext()
 		defer cancel()
@@ -237,14 +251,14 @@ func runRenew(args []string) error {
 	if cp == "" {
 		cp = *clientCert
 	}
-	if err := writeFiles(kp, keyPEM, cp, certPEM); err != nil {
+	if err := writeCredential(kp, keyPEM, cp, certPEM); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "renewed; wrote %s and %s\n", cp, kp)
 	return nil
 }
 
-// --- flows (pure; testable against a fake agent and a stand-in collector) ---
+// --- flows (testable against a fake agent and a stand-in collector) ---
 
 // enrollFlow runs the enrollment handshake and returns the device's new client key
 // and the issued certificate. It records every step and its result into lg.
@@ -302,9 +316,12 @@ func enrollFlow(ag tpmAgent, httpc *http.Client, base, platform string, lg *enro
 	}, &certResp); err != nil {
 		return nil, nil, nil, lg.Fail("enroll/activate", fmt.Errorf("enroll/activate: %w", err))
 	}
+	if err := checkIssuedCert(keyPEM, certResp.ClientCertPEM); err != nil {
+		return nil, nil, nil, lg.Fail("enroll/activate", err)
+	}
 	lg.OK("enroll/activate", "collector issued the per-device client certificate")
-	if certResp.Attestor != nil && certResp.Attestor.Required {
-		lg.OK("attestor-offer", fmt.Sprintf("collector offers attestor %s/%s (%s)", certResp.Attestor.Version, certResp.Attestor.Arch, certResp.Attestor.SHA256[:12]))
+	if o := certResp.Attestor; o != nil && o.Required {
+		lg.OK("attestor-offer", fmt.Sprintf("collector offers attestor %q/%q (%.12s)", o.Version, o.Arch, o.SHA256))
 	}
 	return keyPEM, []byte(certResp.ClientCertPEM), certResp.Attestor, nil
 }
@@ -315,21 +332,24 @@ func attestFlow(ag tpmAgent, httpc *http.Client, base string) ([]byte, error) {
 	if err := getJSON(httpc, base+wire.PathAttestChallenge, &ch); err != nil {
 		return nil, fmt.Errorf("attest/challenge: %w", err)
 	}
+	if ch.AttestID == "" {
+		return nil, fmt.Errorf("attest/challenge: no attest_id")
+	}
 	nonce, err := decodeNonce(ch.NonceB64)
 	if err != nil {
-		return nil, fmt.Errorf("decoding nonce: %w", err)
+		return nil, fmt.Errorf("attest/challenge: %w", err)
 	}
-	wireBytes, err := ag.Quote(nonce)
+	ev, err := ag.Quote(nonce)
 	if err != nil {
 		return nil, fmt.Errorf("quote: %w", err)
 	}
 
-	var ev wire.EvidenceResponse
-	url := base + wire.PathAttestEvidence + "?" + wire.QueryAttestID + "=" + ch.AttestID
-	if err := postBytes(httpc, url, bundle.EvidenceMediaType, wireBytes, &ev); err != nil {
+	var resp wire.EvidenceResponse
+	u := base + wire.PathAttestEvidence + "?" + url.Values{wire.QueryAttestID: {ch.AttestID}}.Encode()
+	if err := postBytes(httpc, u, bundle.EvidenceMediaType, ev, &resp); err != nil {
 		return nil, fmt.Errorf("attest/evidence: %w", err)
 	}
-	return ev.EAR, nil
+	return resp.EAR, nil
 }
 
 // renewFlow asks for a fresh credential over the existing channel; no TPM needed.
@@ -342,33 +362,40 @@ func renewFlow(httpc *http.Client, base string) (keyPEM, certPEM []byte, err err
 	if err := postJSON(httpc, base+wire.PathAttestRenew, wire.RenewRequest{CSRPEM: csrPEM, Attestor: selfInfo()}, &certResp); err != nil {
 		return nil, nil, fmt.Errorf("attest/renew: %w", err)
 	}
+	if err := checkIssuedCert(keyPEM, certResp.ClientCertPEM); err != nil {
+		return nil, nil, fmt.Errorf("attest/renew: %w", err)
+	}
 	return keyPEM, []byte(certResp.ClientCertPEM), nil
 }
 
 // --- HTTP helpers ---
 
-func postJSON(httpc *http.Client, url string, reqBody, out any) error {
+func postJSON(httpc *http.Client, u string, reqBody, out any) error {
 	body, err := json.Marshal(reqBody)
 	if err != nil {
 		return err
 	}
-	return do(httpc, http.MethodPost, url, "application/json", body, out)
+	return do(httpc, http.MethodPost, u, "application/json", body, out)
 }
 
-func postBytes(httpc *http.Client, url, contentType string, body []byte, out any) error {
-	return do(httpc, http.MethodPost, url, contentType, body, out)
+func postBytes(httpc *http.Client, u, contentType string, body []byte, out any) error {
+	return do(httpc, http.MethodPost, u, contentType, body, out)
 }
 
-func getJSON(httpc *http.Client, url string, out any) error {
-	return do(httpc, http.MethodGet, url, "", nil, out)
+func getJSON(httpc *http.Client, u string, out any) error {
+	return do(httpc, http.MethodGet, u, "", nil, out)
 }
 
-func do(httpc *http.Client, method, url, contentType string, body []byte, out any) error {
+// maxResponseBytes caps a collector response body; a larger one is an error,
+// not a truncated read.
+const maxResponseBytes = 1 << 20
+
+func do(httpc *http.Client, method, u, contentType string, body []byte, out any) error {
 	var r io.Reader
 	if body != nil {
 		r = bytes.NewReader(body)
 	}
-	req, err := http.NewRequest(method, url, r)
+	req, err := http.NewRequest(method, u, r)
 	if err != nil {
 		return err
 	}
@@ -380,7 +407,13 @@ func do(httpc *http.Client, method, url, contentType string, body []byte, out an
 		return err
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return fmt.Errorf("reading %s response: %w", resp.Status, err)
+	}
+	if len(respBody) > maxResponseBytes {
+		return fmt.Errorf("%s response exceeds %d bytes", resp.Status, maxResponseBytes)
+	}
 	if resp.StatusCode/100 != 2 {
 		return serverError(resp.StatusCode, respBody)
 	}
@@ -393,18 +426,27 @@ func do(httpc *http.Client, method, url, contentType string, body []byte, out an
 }
 
 // serverError renders a non-2xx response, surfacing a security Detection where one
-// is present so a rejection reads clearly in the device log.
+// is present so a rejection reads clearly in the device log. Collector text is
+// quoted and capped so it cannot forge or flood log lines.
 func serverError(code int, body []byte) error {
+	const max = 512
 	var er wire.ErrorResponse
 	if json.Unmarshal(body, &er) == nil {
 		if er.Detection != nil {
-			return fmt.Errorf("HTTP %d: detection %s: %s", code, er.Detection.Kind, er.Detection.Detail)
+			return fmt.Errorf("HTTP %d: detection %q: %q", code, clip(er.Detection.Kind, max), clip(er.Detection.Detail, max))
 		}
 		if er.Error != "" {
-			return fmt.Errorf("HTTP %d: %s", code, er.Error)
+			return fmt.Errorf("HTTP %d: %q", code, clip(er.Error, max))
 		}
 	}
-	return fmt.Errorf("HTTP %d: %s", code, strings.TrimSpace(string(body)))
+	return fmt.Errorf("HTTP %d: %q", code, clip(strings.TrimSpace(string(body)), max))
+}
+
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "..."
+	}
+	return s
 }
 
 // --- credential generation ---
@@ -431,6 +473,27 @@ func genKeyCSR() (keyPEM []byte, csrPEM string, err error) {
 	return keyPEM, csrPEM, nil
 }
 
+// checkIssuedCert confirms the collector's certificate is a PEM x509 cert for
+// the key just generated, so a bad response never replaces a working credential.
+func checkIssuedCert(keyPEM []byte, certPEMStr string) error {
+	key, err := parseECPrivateKeyPEM(keyPEM)
+	if err != nil {
+		return err
+	}
+	block, _ := pem.Decode([]byte(certPEMStr))
+	if block == nil || block.Type != "CERTIFICATE" {
+		return fmt.Errorf("collector returned no PEM certificate")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("issued certificate: %w", err)
+	}
+	if !key.PublicKey.Equal(cert.PublicKey) {
+		return fmt.Errorf("issued certificate is not for this device's key")
+	}
+	return nil
+}
+
 // parseECPrivateKeyPEM parses the per-device key (PKCS#8 as genKeyCSR writes it, or
 // SEC1) back into an ECDSA signer, to sign the enrollment transcript.
 func parseECPrivateKeyPEM(keyPEM []byte) (*ecdsa.PrivateKey, error) {
@@ -449,8 +512,7 @@ func parseECPrivateKeyPEM(keyPEM []byte) (*ecdsa.PrivateKey, error) {
 }
 
 // nodeIDFromCertPEM extracts the device node-id from the issued client cert's
-// urn:fluidstack:tpm:node-id SAN. Kept inline so the attestor needs no server-side
-// package.
+// urn:fluidstack:tpm:node-id SAN.
 func nodeIDFromCertPEM(certPEM []byte) (string, error) {
 	block, _ := pem.Decode(certPEM)
 	if block == nil {
@@ -471,44 +533,97 @@ func nodeIDFromCertPEM(certPEM []byte) (string, error) {
 
 // --- TLS dialer ---
 
-// dialer builds an mTLS client presenting cert/key and trusting the collector by CA
-// bundle or by a pinned server SPKI fingerprint.
-func dialer(certPath, keyPath, serverCAPath, serverPin string) (*http.Client, error) {
+// dialer builds an mTLS client presenting cert/key and trusting the collector by
+// SPKI pin, CA bundle, or both (then both must pass). It does not follow
+// redirects or use a proxy.
+func dialer(certPath, keyPath, serverCAPath, serverPins string) (*http.Client, error) {
+	if serverCAPath == "" && serverPins == "" {
+		return nil, fmt.Errorf("one of --server-ca or --server-pin is required")
+	}
 	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil {
 		return nil, fmt.Errorf("loading client credential: %w", err)
 	}
-	tc := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+	tc := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
 
-	if serverPin != "" {
-		pin := strings.ToLower(strings.TrimSpace(serverPin))
-		if _, err := hex.DecodeString(pin); err != nil || len(pin) != 64 {
-			return nil, fmt.Errorf("--server-pin must be 64 hex chars")
-		}
-		tc.InsecureSkipVerify = true // replaced by the SPKI pin below
-		tc.VerifyConnection = func(cs tls.ConnectionState) error {
-			if len(cs.PeerCertificates) == 0 {
-				return fmt.Errorf("collector presented no certificate")
-			}
-			sum := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
-			if got := hex.EncodeToString(sum[:]); got != pin {
-				return fmt.Errorf("collector SPKI %s does not match pin %s", got, pin)
-			}
-			return nil
-		}
-	}
 	if serverCAPath != "" {
 		pemBytes, err := os.ReadFile(serverCAPath)
 		if err != nil {
 			return nil, fmt.Errorf("reading --server-ca: %w", err)
 		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pemBytes) {
+		tc.RootCAs = x509.NewCertPool()
+		if !tc.RootCAs.AppendCertsFromPEM(pemBytes) {
 			return nil, fmt.Errorf("--server-ca contained no certificates")
 		}
-		tc.RootCAs = pool
 	}
-	return &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: tc}}, nil
+	if serverPins != "" {
+		pins, err := parsePins(serverPins)
+		if err != nil {
+			return nil, err
+		}
+		// Go's own verification is off so a self-signed collector can be pinned;
+		// VerifyConnection runs on every handshake and redoes the CA check itself.
+		roots := tc.RootCAs
+		tc.InsecureSkipVerify = true
+		tc.VerifyConnection = func(cs tls.ConnectionState) error {
+			return verifyPeer(cs, roots, pins)
+		}
+	}
+	return &http.Client{
+		Timeout:       30 * time.Second,
+		Transport:     &http.Transport{TLSClientConfig: tc},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, nil
+}
+
+// verifyPeer checks the collector's leaf against the pin set and, if roots is
+// set, its chain and name against roots.
+func verifyPeer(cs tls.ConnectionState, roots *x509.CertPool, pins map[string]bool) error {
+	if len(cs.PeerCertificates) == 0 {
+		return fmt.Errorf("collector presented no certificate")
+	}
+	leaf := cs.PeerCertificates[0]
+	if roots != nil {
+		inter := x509.NewCertPool()
+		for _, c := range cs.PeerCertificates[1:] {
+			inter.AddCert(c)
+		}
+		if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, DNSName: cs.ServerName}); err != nil {
+			return fmt.Errorf("collector certificate: %w", err)
+		}
+	}
+	sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	if got := hex.EncodeToString(sum[:]); !pins[got] {
+		return fmt.Errorf("collector SPKI %s matches no --server-pin", got)
+	}
+	return nil
+}
+
+// parsePins reads a comma-separated list of hex SHA-256 SPKI pins. More than one
+// lets a fleet carry the next key's pin across a collector key rotation.
+func parsePins(s string) (map[string]bool, error) {
+	pins := map[string]bool{}
+	for _, p := range strings.Split(s, ",") {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if _, err := hex.DecodeString(p); err != nil || len(p) != 2*sha256.Size {
+			return nil, fmt.Errorf("--server-pin %q is not 64 hex chars", p)
+		}
+		pins[p] = true
+	}
+	return pins, nil
+}
+
+// checkHTTPSURL parses a collector base URL and returns it without a trailing
+// slash. Only https is accepted: over plain http there is no mTLS and no pin.
+func checkHTTPSURL(s string) (string, error) {
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("%q is not an https://host[:port] URL", s)
+	}
+	return strings.TrimRight(s, "/"), nil
 }
 
 // --- shared client flags ---
@@ -529,21 +644,27 @@ func addClientFlags(fs *flag.FlagSet) *clientFlags {
 	c := &clientFlags{}
 	fs.StringVar(&c.collector, "collector", "", "collector base URL, e.g. https://collector:9443 (required)")
 	fs.StringVar(&c.serverCA, "server-ca", "", "PEM bundle to verify the collector")
-	fs.StringVar(&c.serverPin, "server-pin", "", "hex sha-256 of the collector's server SPKI to pin")
+	fs.StringVar(&c.serverPin, "server-pin", "", "hex sha-256 of the collector's server SPKI to pin; comma-separate to accept several")
 	fs.StringVar(&c.nodeID, "node-id", "", "stable device identity (required for attest; must match the channel cert)")
-	fs.StringVar(&c.pcrs, "pcrs", "sha256:0,1,4,15", "PCR selection to quote, as bank:csv")
-	fs.StringVar(&c.akCtx, "ak-ctx", "0x81010002", "AK context: a persistent handle or a context file")
-	fs.StringVar(&c.tpm, "tpm", "device:/dev/tpmrm0", "TPM device for tpm2-tools -T")
+	fs.StringVar(&c.pcrs, "pcrs", defaultPCRs, "PCR selection to quote, as bank:csv")
+	fs.StringVar(&c.akCtx, "ak-ctx", defaultAKCtx, "AK context: a persistent handle or a context file")
+	fs.StringVar(&c.tpm, "tpm", defaultTPM, "TPM device for tpm2-tools -T")
 	fs.StringVar(&c.quoteCmd, "quote-cmd", "tpm2_quote", "tpm2_quote binary")
 	fs.StringVar(&c.pcrreadCmd, "pcrread-cmd", "tpm2_pcrread", "tpm2_pcrread binary")
 	return c
 }
 
+// check validates the shared flags and normalises --collector.
 func (c *clientFlags) check() error {
-	switch {
-	case c.collector == "":
+	if c.collector == "" {
 		return fmt.Errorf("--collector is required")
-	case c.serverCA == "" && c.serverPin == "":
+	}
+	u, err := checkHTTPSURL(c.collector)
+	if err != nil {
+		return fmt.Errorf("--collector: %w", err)
+	}
+	c.collector = u
+	if c.serverCA == "" && c.serverPin == "" {
 		return fmt.Errorf("one of --server-ca or --server-pin is required")
 	}
 	return nil
@@ -559,16 +680,6 @@ func (c *clientFlags) quoteCfg() quoteConfig {
 		quoteCmd:   c.quoteCmd,
 		pcrreadCmd: c.pcrreadCmd,
 	}
-}
-
-func writeFiles(keyPath string, keyPEM []byte, certPath string, certPEM []byte) error {
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
-		return fmt.Errorf("writing key: %w", err)
-	}
-	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
-		return fmt.Errorf("writing cert: %w", err)
-	}
-	return nil
 }
 
 // earSummary pulls ear.status out of a collector response for the loop's log

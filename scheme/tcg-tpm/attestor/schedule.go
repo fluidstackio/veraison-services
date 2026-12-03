@@ -8,22 +8,23 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strconv"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
 )
 
-// Periodic attestation. A device attests on a schedule -- every 60 minutes by
-// default -- and renews its credential before it expires. Three ways to run
-// it, picked by what the box has:
+// Periodic attestation. A device attests on a schedule (every 60 minutes by
+// default) and renews its credential before it expires. Three ways to run it,
+// picked by what the box has:
 //
 //   - systemd: a oneshot service + timer (schedule install, on a box with systemd)
 //   - cron:    a /etc/cron.d entry                (schedule install --mode cron)
@@ -87,25 +88,31 @@ func attestConfigFrom(path string) (*attestConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("config %s: %w", path, err)
 	}
+	withDefault := func(k, def string) string {
+		if v := m[k]; v != "" {
+			return v
+		}
+		return def
+	}
 	c := &attestConfig{
 		collector: m["COLLECTOR_URL"], serverPin: m["SERVER_PIN"], nodeID: m["NODE_ID"],
-		tpm: m["TPM"], akCtx: m["AK_CTX"], pcrs: m["PCRS"],
+		tpm: withDefault("TPM", defaultTPM), akCtx: withDefault("AK_CTX", defaultAKCtx), pcrs: withDefault("PCRS", defaultPCRs),
 		clientCert: confPath(m, dir, "CLIENT_CERT", "state/client.crt"),
 		clientKey:  confPath(m, dir, "CLIENT_KEY", "state/client.key"),
 	}
-	if c.tpm == "" {
-		c.tpm = "device:/dev/tpmrm0"
-	}
-	if c.akCtx == "" {
-		c.akCtx = "0x81010002"
-	}
-	if c.pcrs == "" {
-		c.pcrs = "sha256:0,1,4,15"
-	}
-	for k, v := range map[string]string{"COLLECTOR_URL": c.collector, "SERVER_PIN": c.serverPin, "NODE_ID": c.nodeID} {
-		if v == "" {
+	for _, k := range []string{"COLLECTOR_URL", "SERVER_PIN", "NODE_ID"} {
+		if m[k] == "" {
 			return nil, fmt.Errorf("config %s: %s is not set", path, k)
 		}
+	}
+	if c.collector, err = checkHTTPSURL(c.collector); err != nil {
+		return nil, fmt.Errorf("config %s: COLLECTOR_URL: %w", path, err)
+	}
+	if _, err := parsePins(c.serverPin); err != nil {
+		return nil, fmt.Errorf("config %s: %w", path, err)
+	}
+	if _, err := parsePCRSelection(c.pcrs); err != nil {
+		return nil, fmt.Errorf("config %s: PCRS: %w", path, err)
 	}
 	return c, nil
 }
@@ -130,7 +137,11 @@ func certNotAfter(path string) (time.Time, error) {
 // attestOnce runs one round: renew first if the credential is within
 // renewBefore of expiry (or already expired), then attest. Returns the EAR.
 func attestOnce(c *attestConfig, serverCA string, renewBefore time.Duration, newAgent func(quoteConfig) tpmAgent) ([]byte, error) {
-	if notAfter, err := certNotAfter(c.clientCert); err == nil && time.Until(notAfter) < renewBefore {
+	notAfter, err := certNotAfter(c.clientCert)
+	if err != nil {
+		return nil, fmt.Errorf("client certificate: %w", err)
+	}
+	if time.Until(notAfter) < renewBefore {
 		httpc, err := dialer(c.clientCert, c.clientKey, serverCA, c.serverPin)
 		if err != nil {
 			return nil, err
@@ -139,7 +150,7 @@ func attestOnce(c *attestConfig, serverCA string, renewBefore time.Duration, new
 		if err != nil {
 			return nil, fmt.Errorf("renew (credential expires %s): %w", notAfter.Format(time.RFC3339), err)
 		}
-		if err := writeFiles(c.clientKey, keyPEM, c.clientCert, certPEM); err != nil {
+		if err := writeCredential(c.clientKey, keyPEM, c.clientCert, certPEM); err != nil {
 			return nil, err
 		}
 		fmt.Fprintf(os.Stderr, "renewed credential (was expiring %s)\n", notAfter.Format(time.RFC3339))
@@ -152,8 +163,7 @@ func attestOnce(c *attestConfig, serverCA string, renewBefore time.Duration, new
 	return attestFlow(ag, httpc, c.collector)
 }
 
-// quoteCfg mirrors clientFlags.quoteCfg: the config path must carry the same
-// tool defaults the flag path does, or the exec agent has no commands to run.
+// quoteCfg mirrors clientFlags.quoteCfg, with the default tool names.
 func (c *attestConfig) quoteCfg() quoteConfig {
 	return quoteConfig{
 		nodeID: c.nodeID, pcrs: c.pcrs, akCtx: c.akCtx, tpm: c.tpm, agentVer: Version,
@@ -188,7 +198,8 @@ const scheduleName = "fs-tpm-attest"
 
 // cronSpec turns an interval into a cron schedule. Minute granularity: an
 // interval under an hour must divide 60; one of whole hours must divide 24.
-// The minute offset is spread per device so a fleet does not attest in lockstep.
+// offset spreads the start minute per device so a fleet does not attest in
+// lockstep.
 func cronSpec(every time.Duration, offset int) (string, error) {
 	mins := int(every / time.Minute)
 	if mins <= 0 || every%time.Minute != 0 {
@@ -199,15 +210,28 @@ func cronSpec(every time.Duration, offset int) (string, error) {
 		if 60%mins != 0 {
 			return "", fmt.Errorf("interval %s does not divide an hour; use the loop mode", every)
 		}
-		return fmt.Sprintf("*/%d * * * *", mins), nil
+		return fmt.Sprintf("%d-59/%d * * * *", offset%mins, mins), nil
 	case mins%60 == 0 && (mins/60) <= 24 && 24%(mins/60) == 0:
 		return fmt.Sprintf("%d */%d * * *", offset%60, mins/60), nil
 	}
 	return "", fmt.Errorf("interval %s does not fit cron; use the loop mode (attest --every)", every)
 }
 
+// safePathRE is what a path may contain to be written unquoted into a unit file
+// or cron line: no whitespace, no newline, no systemd "%" specifier or cron "%"
+// newline, no shell metacharacters.
+var safePathRE = regexp.MustCompile(`^/[A-Za-z0-9._/+@:-]*$`)
+
 // scheduleFiles renders the systemd unit+timer or the cron.d entry.
 func scheduleFiles(mode, exe, conf string, every time.Duration, offset int) (map[string]string, error) {
+	for _, p := range []string{exe, conf} {
+		if !safePathRE.MatchString(p) {
+			return nil, fmt.Errorf("path %q must be absolute and use only [A-Za-z0-9._/+@:-]", p)
+		}
+	}
+	if every < time.Minute || every%time.Second != 0 {
+		return nil, fmt.Errorf("interval %s must be whole seconds and at least 1m", every)
+	}
 	cmd := fmt.Sprintf("%s attest --config %s", exe, conf)
 	switch mode {
 	case "systemd":
@@ -226,14 +250,14 @@ Description=Attest every %s
 
 [Timer]
 OnBootSec=2min
-OnUnitActiveSec=%s
+OnUnitActiveSec=%ds
 RandomizedDelaySec=%ds
 Persistent=true
 Unit=%s.service
 
 [Install]
 WantedBy=timers.target
-`, every, every, offset%300+1, scheduleName),
+`, every, int(every/time.Second), offset%300+1, scheduleName),
 		}, nil
 	case "cron":
 		spec, err := cronSpec(every, offset)
@@ -285,29 +309,14 @@ func runSchedule(args []string) error {
 	if m == "auto" {
 		m = detectMode()
 	}
-	offset := rand.New(rand.NewSource(time.Now().UnixNano())).Intn(300) //nolint:gosec // spread, not secrecy
+	offset := rand.IntN(300) //nolint:gosec // spread, not secrecy
 
 	switch args[0] {
 	case "show":
 		fmt.Printf("mode=%s every=%s exe=%s\n", m, *every, *exe)
 		return nil
 	case "remove":
-		for _, p := range []string{filepath.Join(*unitDir, scheduleName+".timer"), filepath.Join(*unitDir, scheduleName+".service"), filepath.Join(*cronDir, scheduleName)} {
-			if _, err := os.Stat(p); err == nil {
-				if *dry {
-					fmt.Printf("would remove %s\n", p)
-					continue
-				}
-				if strings.HasSuffix(p, ".timer") {
-					_ = exec.Command("systemctl", "disable", "--now", scheduleName+".timer").Run()
-				}
-				if err := os.Remove(p); err != nil {
-					return err
-				}
-				fmt.Printf("removed %s\n", p)
-			}
-		}
-		return nil
+		return removeSchedule(*unitDir, *cronDir, *dry)
 	case "install":
 	default:
 		return fmt.Errorf("unknown schedule command %q", args[0])
@@ -340,7 +349,7 @@ func runSchedule(args []string) error {
 			fmt.Printf("---- %s\n%s", path, body)
 			continue
 		}
-		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		if err := writeFileAtomic(path, []byte(body), 0o644); err != nil {
 			return fmt.Errorf("writing %s: %w", path, err)
 		}
 		fmt.Printf("wrote %s\n", path)
@@ -373,4 +382,37 @@ func loopContext() (context.Context, context.CancelFunc) {
 	return ctx, cancel
 }
 
-func itoa(n int) string { return strconv.Itoa(n) }
+// removeSchedule disables and deletes whatever schedule install wrote.
+func removeSchedule(unitDir, cronDir string, dry bool) error {
+	timer := filepath.Join(unitDir, scheduleName+".timer")
+	units := 0
+	for _, p := range []string{timer, filepath.Join(unitDir, scheduleName+".service"), filepath.Join(cronDir, scheduleName)} {
+		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if dry {
+			fmt.Printf("would remove %s\n", p)
+			continue
+		}
+		if p == timer {
+			if out, err := exec.Command("systemctl", "disable", "--now", scheduleName+".timer").CombinedOutput(); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: systemctl disable: %v: %s\n", err, strings.TrimSpace(string(out)))
+			}
+		}
+		if err := os.Remove(p); err != nil {
+			return err
+		}
+		if strings.HasPrefix(p, unitDir) {
+			units++
+		}
+		fmt.Printf("removed %s\n", p)
+	}
+	if units > 0 {
+		if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
+			return fmt.Errorf("systemctl daemon-reload: %v: %s", err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}

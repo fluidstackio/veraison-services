@@ -8,20 +8,16 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
-	"github.com/veraison/services/scheme/tcg-tpm/admission"
 	"os"
 	"path/filepath"
+
+	"github.com/veraison/services/scheme/tcg-tpm/admission"
 )
 
-// This is the device-side TPM setup that enroll/attest take as a precondition:
-// the execAgent CONSUMES a persisted AK handle and an EK certificate file, but
-// nothing CREATES them. runProvision drives the tpm2-tools sequence on a fresh
-// CM8100 so it is ready to enrol, then leaves the handles and files where
-// enroll/attest expect them (--ek-cert, --ek-ctx, --ak-ctx).
-//
-// The tpm2-tools flag spellings here are the common forms (matching tpm.go);
-// the device's exact tool versions are confirmed in the lab. The arg-building
-// helpers below are pure so they can be unit-tested without a TPM.
+// Provisioning is the one-time device-side TPM setup enroll and attest assume:
+// it creates and persists the EK and AK and extracts the EK certificate, leaving
+// the handles and files where enroll/attest expect them (--ek-cert, --ek-ctx,
+// --ak-ctx). The argv builders are pure so they can be tested without a TPM.
 
 // provisionConfig is everything one provisioning run needs. Handles and output
 // paths line up with the flags enroll/attest already consume.
@@ -57,16 +53,16 @@ func runProvision(args []string) error {
 func parseProvisionConfig(args []string) provisionConfig {
 	fs := flag.NewFlagSet("provision", flag.ExitOnError)
 	var (
-		tpm       = fs.String("tpm", "device:/dev/tpmrm0", "TPM device for tpm2-tools -T")
+		tpm       = fs.String("tpm", defaultTPM, "TPM device for tpm2-tools -T")
 		ekAlg     = fs.String("ek-alg", "rsa", "EK key algorithm (RSA for the TCG EK profile; credential activation needs RSA)")
-		ekHandle  = fs.String("ek-ctx", "0x81010001", "persistent handle to evict the EK to (matches enroll --ek-ctx)")
-		akHandle  = fs.String("ak-ctx", "0x81010002", "persistent handle to evict the AK to (matches enroll/attest --ak-ctx)")
+		ekHandle  = fs.String("ek-ctx", defaultEKCtx, "persistent handle to evict the EK to (matches enroll --ek-ctx)")
+		akHandle  = fs.String("ak-ctx", defaultAKCtx, "persistent handle to evict the AK to (matches enroll/attest --ak-ctx)")
 		nvIndex   = fs.String("ek-nv-index", "0x01c00002", "NV index holding the RSA EK certificate (ST TPM)")
 		fromSvc   = fs.Bool("ek-cert-from-service", false, "fetch the EK cert via tpm2_getekcertificate instead of reading NV")
 		outEKCert = fs.String("out-ek-cert", "ek.crt", "where to write the EK certificate PEM (feed to enroll --ek-cert)")
 		outAKPub  = fs.String("out-ak-pub", "ak.pub", "where to write the AK public key PEM")
 		outAKName = fs.String("out-ak-name", "ak.name", "where to write the AK name (feed to quote --ak-name)")
-		workDir   = fs.String("work", "", "working directory for intermediate files (default: a temp dir)")
+		workDir   = fs.String("work", "", "parent directory for the per-run temp dir (default: the system temp dir)")
 
 		createekCmd         = fs.String("createek-cmd", "tpm2_createek", "tpm2_createek binary")
 		evictcontrolCmd     = fs.String("evictcontrol-cmd", "tpm2_evictcontrol", "tpm2_evictcontrol binary")
@@ -87,27 +83,21 @@ func parseProvisionConfig(args []string) provisionConfig {
 	}
 }
 
-// provision runs the EK, EK-cert, and AK steps in order. It is kept thin: each
-// tpm2 invocation is one runCmd with args from a pure helper, so the argv is
-// exercised in tests and only the exec is untested.
+// provision runs the EK, EK-cert, and AK steps in order, one runCmd per step
+// with argv from a pure helper.
 func provision(cfg provisionConfig) error {
-	work := cfg.work
-	if work == "" {
-		var err error
-		work, err = os.MkdirTemp("", "fs-tpm-provision-")
-		if err != nil {
-			return fmt.Errorf("creating work dir: %w", err)
-		}
-		defer os.RemoveAll(work)
+	work, cleanup, err := tempWorkDir(cfg.work)
+	if err != nil {
+		return err
 	}
+	defer cleanup()
 	ekCtx := filepath.Join(work, "ek.ctx")
 	ekPub := filepath.Join(work, "ek.pub")
 	ekDER := filepath.Join(work, "ek.der")
 	akCtx := filepath.Join(work, "ak.ctx")
 
-	// 1. Create the EK and persist it. The EK is RSA (TCG EK profile); credential
-	//    activation needs an RSA EK. evictcontrol fails if the handle is already
-	//    occupied, which on a re-run simply means the EK is already there.
+	// 1. Create the EK and persist it. evictcontrol fails if the handle is
+	//    already occupied, which on a re-run means the EK is already there.
 	if err := runCmd(cfg.createekCmd, createEKArgs(cfg.tpm, cfg.ekAlg, ekCtx, ekPub)...); err != nil {
 		return fmt.Errorf("tpm2_createek: %w", err)
 	}
@@ -120,9 +110,8 @@ func provision(cfg provisionConfig) error {
 		return fmt.Errorf("tpm2_flushcontext (transient objects): %w", err)
 	}
 
-	// 2. Extract the EK certificate: from the TPM NV index by default, or from the
-	//    vendor service when the deployment uses one. Validate the bytes parse as an
-	//    x509 certificate before wrapping to PEM.
+	// 2. Extract the EK certificate from NV (default) or the vendor service, and
+	//    check it parses as x509 before writing it as PEM.
 	if cfg.fromSvc {
 		if err := runCmd(cfg.getekcertificateCmd, getEKCertArgs(cfg.tpm, ekDER)...); err != nil {
 			return fmt.Errorf("tpm2_getekcertificate: %w", err)
@@ -136,17 +125,16 @@ func provision(cfg provisionConfig) error {
 	if err != nil {
 		return fmt.Errorf("reading EK cert DER: %w", err)
 	}
-	certPEM, err := derToCertPEM(der)
+	ekPEM, err := certPEM(der)
 	if err != nil {
 		return fmt.Errorf("EK certificate: %w", err)
 	}
-	if err := os.WriteFile(cfg.outEKCert, certPEM, 0o644); err != nil {
+	if err := writeFileAtomic(cfg.outEKCert, ekPEM, 0o644); err != nil {
 		return fmt.Errorf("writing %s: %w", cfg.outEKCert, err)
 	}
 
-	// 3. Create the AK under the EK and persist it. tpm2_createak satisfies the EK's
-	//    endorsement-hierarchy policy itself, so no explicit policy session is built
-	//    here (modern tpm2-tools; its -P is the endorsement auth, not a session).
+	// 3. Create the AK under the EK and persist it. tpm2_createak satisfies the
+	//    EK's endorsement-hierarchy policy itself, so no policy session is built.
 	if err := runCmd(cfg.createakCmd,
 		createAKArgs(cfg.tpm, cfg.ekHandle, akCtx, cfg.outAKPub, cfg.outAKName)...,
 	); err != nil {
@@ -155,9 +143,8 @@ func provision(cfg provisionConfig) error {
 	if err := runCmd(cfg.evictcontrolCmd, evictControlArgs(cfg.tpm, akCtx, cfg.akHandle)...); err != nil {
 		return fmt.Errorf("tpm2_evictcontrol (AK -> %s): %w", cfg.akHandle, err)
 	}
-	// Leave the TPM with no transient objects: the AK and EK now live at persistent
-	// handles, and a leftover transient (which survives this process's exit until the
-	// next TPM reset) would starve later createak/activatecredential of object slots.
+	// Leave no transient objects: one survives this process until the next TPM
+	// reset and would starve later commands of object slots.
 	if err := runCmd(cfg.flushcontextCmd, "-T", cfg.tpm, "-t"); err != nil {
 		return fmt.Errorf("tpm2_flushcontext (transient objects): %w", err)
 	}
@@ -171,27 +158,48 @@ func provision(cfg provisionConfig) error {
 	fmt.Fprintf(os.Stderr, "  AK (ecc/sha256/ecdsa) persisted at %s\n", cfg.akHandle)
 	fmt.Fprintf(os.Stderr, "  wrote %s (EK cert PEM, from %s), %s, %s\n", cfg.outEKCert, src, cfg.outAKPub, cfg.outAKName)
 	// The value an operator binds an onboarding credential to (POST /v1/onboard
-	// ek_sha256). Printed to stdout so it can be captured on its own.
-	if ekCert, err := x509.ParseCertificate(der); err == nil {
-		if ekSHA, err := admission.EKSHA256(ekCert.PublicKey); err == nil {
-			fmt.Fprintf(os.Stderr, "  EK sha-256 (for onboarding ek_sha256): %s\n", ekSHA)
-			fmt.Printf("ek_sha256=%s\n", ekSHA)
-		}
+	// ek_sha256), on stdout so it can be captured on its own.
+	ekSHA, err := ekSHA256(ekPEM)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "  warning: no EK sha-256: %v\n", err)
+	} else {
+		fmt.Fprintf(os.Stderr, "  EK sha-256 (for onboarding ek_sha256): %s\n", ekSHA)
+		fmt.Printf("ek_sha256=%s\n", ekSHA)
 	}
 	fmt.Fprintf(os.Stderr, "next: enroll --ek-cert %s --ek-ctx %s --ak-ctx %s\n", cfg.outEKCert, cfg.ekHandle, cfg.akHandle)
 	return nil
 }
 
-// derToCertPEM validates DER as an x509 certificate and wraps it in a PEM block,
-// passing a cert that is already PEM through unchanged. Mirrors execAgent.EKCertPEM.
-func derToCertPEM(data []byte) ([]byte, error) {
-	if block, _ := pem.Decode(data); block != nil {
-		return data, nil // already PEM
+// certPEM checks data (PEM or DER) is one x509 certificate and returns it as a
+// PEM CERTIFICATE block.
+func certPEM(data []byte) ([]byte, error) {
+	der := data
+	if block, rest := pem.Decode(data); block != nil {
+		if block.Type != "CERTIFICATE" {
+			return nil, fmt.Errorf("PEM block is %q, not CERTIFICATE", block.Type)
+		}
+		if b, _ := pem.Decode(rest); b != nil {
+			return nil, fmt.Errorf("more than one PEM block")
+		}
+		der = block.Bytes
 	}
-	if _, err := x509.ParseCertificate(data); err != nil {
-		return nil, fmt.Errorf("bytes are neither PEM nor DER x509: %w", err)
+	if _, err := x509.ParseCertificate(der); err != nil {
+		return nil, fmt.Errorf("not an x509 certificate: %w", err)
 	}
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: data}), nil
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), nil
+}
+
+// ekSHA256 is admission's EK fingerprint of a PEM EK certificate.
+func ekSHA256(p []byte) (string, error) {
+	block, _ := pem.Decode(p)
+	if block == nil {
+		return "", fmt.Errorf("no PEM certificate")
+	}
+	c, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return "", err
+	}
+	return admission.EKSHA256(c.PublicKey)
 }
 
 // --- pure argv builders (unit-tested; the exec itself needs a TPM) ---

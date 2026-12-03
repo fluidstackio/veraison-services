@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -23,10 +24,11 @@ import (
 func TestFetchAttestor_VerifiesAndInstalls(t *testing.T) {
 	build := []byte("#!/bin/sh\necho v2\n")
 	sum := sha256.Sum256(build)
-	offer := &wire.AttestorOffer{Version: "v2", Arch: "arm64", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(build)), Required: true, Path: wire.PathAttestBinary + "?arch=arm64"}
+	arch := runtime.GOARCH
+	offer := &wire.AttestorOffer{Version: "v2", Arch: arch, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(build)), Required: true, Path: wire.PathAttestBinary + "?arch=" + arch}
 	served := build
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != wire.PathAttestBinary || r.URL.Query().Get("arch") != "arm64" {
+		if r.URL.Path != wire.PathAttestBinary || r.URL.Query().Get("arch") != arch {
 			w.WriteHeader(404)
 			return
 		}
@@ -35,7 +37,8 @@ func TestFetchAttestor_VerifiesAndInstalls(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	out := filepath.Join(t.TempDir(), "attestor.new")
+	dir := t.TempDir()
+	out := filepath.Join(dir, "attestor.new")
 	path, err := fetchAttestor(srv.Client(), srv.URL, offer, out, false)
 	if err != nil {
 		t.Fatal(err)
@@ -50,13 +53,45 @@ func TestFetchAttestor_VerifiesAndInstalls(t *testing.T) {
 	if _, err := fetchAttestor(srv.Client(), srv.URL, offer, out, false); err == nil || !strings.Contains(err.Error(), "sha256") {
 		t.Fatalf("tampered build accepted: %v", err)
 	}
-	if _, err := os.Stat(out + ".part"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("partial file left behind")
+	// Short and long deliveries: refused on size.
+	for _, b := range [][]byte{build[:5], append(append([]byte{}, build...), 'x')} {
+		served = b
+		if _, err := fetchAttestor(srv.Client(), srv.URL, offer, out, false); err == nil || !strings.Contains(err.Error(), "bytes") {
+			t.Fatalf("%d-byte build accepted: %v", len(b), err)
+		}
 	}
-	// Short delivery: refused on size.
-	served = build[:5]
-	if _, err := fetchAttestor(srv.Client(), srv.URL, offer, out, false); err == nil || !strings.Contains(err.Error(), "bytes") {
-		t.Fatalf("short build accepted: %v", err)
+	// The good build stays; no partial file is left beside it.
+	if got, _ := os.ReadFile(out); string(got) != string(build) {
+		t.Fatalf("good build replaced by a refused one: %q", got)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 1 {
+		t.Fatalf("leftover files: %v", ents)
+	}
+}
+
+// Regression: offers were acted on unchecked: a build for another architecture
+// would have replaced the attestor, and a path such as "@evil.example/" turned
+// the collector URL's host into userinfo and fetched from elsewhere.
+func TestCheckOffer(t *testing.T) {
+	good := wire.AttestorOffer{Arch: runtime.GOARCH, SHA256: strings.Repeat("ab", 32), Size: 10, Path: wire.PathAttestBinary + "?arch=" + runtime.GOARCH}
+	if err := checkOffer(&good); err != nil {
+		t.Fatal(err)
+	}
+	for name, mut := range map[string]func(*wire.AttestorOffer){
+		"other arch":   func(o *wire.AttestorOffer) { o.Arch = "mips" },
+		"short sha":    func(o *wire.AttestorOffer) { o.SHA256 = "ab" },
+		"upper sha":    func(o *wire.AttestorOffer) { o.SHA256 = strings.Repeat("AB", 32) },
+		"zero size":    func(o *wire.AttestorOffer) { o.Size = 0 },
+		"huge size":    func(o *wire.AttestorOffer) { o.Size = maxAttestorSize + 1 },
+		"userinfo":     func(o *wire.AttestorOffer) { o.Path = "@evil.example/x" },
+		"other path":   func(o *wire.AttestorOffer) { o.Path = "/v1/attest/binaryx" },
+		"absolute url": func(o *wire.AttestorOffer) { o.Path = "https://evil.example" + wire.PathAttestBinary },
+	} {
+		o := good
+		mut(&o)
+		if err := checkOffer(&o); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }
 
@@ -87,7 +122,7 @@ func TestAttestLoop_RoundsAndStop(t *testing.T) {
 }
 
 func TestCronSpecAndScheduleFiles(t *testing.T) {
-	cases := map[time.Duration]string{60 * time.Minute: "7 */1 * * *", 15 * time.Minute: "*/15 * * * *", 6 * time.Hour: "7 */6 * * *"}
+	cases := map[time.Duration]string{60 * time.Minute: "7 */1 * * *", 15 * time.Minute: "7-59/15 * * * *", 5 * time.Minute: "2-59/5 * * * *", 6 * time.Hour: "7 */6 * * *"}
 	for every, want := range cases {
 		got, err := cronSpec(every, 7)
 		if err != nil || got != want {
@@ -103,12 +138,33 @@ func TestCronSpecAndScheduleFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(files["fs-tpm-attest.timer"], "OnUnitActiveSec=1h0m0s") || !strings.Contains(files["fs-tpm-attest.service"], "ExecStart=/opt/fs-tpm-attestor attest --config /opt/og/fs-attestor.conf") {
+	if !strings.Contains(files["fs-tpm-attest.timer"], "OnUnitActiveSec=3600s") || !strings.Contains(files["fs-tpm-attest.service"], "ExecStart=/opt/fs-tpm-attestor attest --config /opt/og/fs-attestor.conf") {
 		t.Fatalf("units:\n%v", files)
 	}
 	cron, err := scheduleFiles("cron", "/opt/fs-tpm-attestor", "/opt/og/fs-attestor.conf", 60*time.Minute, 3)
 	if err != nil || !strings.Contains(cron["fs-tpm-attest"], "3 */1 * * * root /opt/fs-tpm-attestor attest --config /opt/og/fs-attestor.conf") {
 		t.Fatalf("cron: %v %v", cron, err)
+	}
+}
+
+// Regression: paths were written unquoted into unit and cron files, so a space,
+// newline or "%" (a systemd specifier, a cron newline) changed the command or
+// injected lines; a sub-minute or zero interval was accepted.
+func TestScheduleFiles_RejectsUnsafeInput(t *testing.T) {
+	for _, p := range []string{"relative/attestor", "/opt/a b", "/opt/a\nExecStartPre=/bin/sh", "/opt/100%", "/opt/$(x)", "/opt/a;b"} {
+		for _, mode := range []string{"systemd", "cron"} {
+			if _, err := scheduleFiles(mode, p, "/opt/og/fs-attestor.conf", time.Hour, 0); err == nil {
+				t.Errorf("%s exe %q accepted", mode, p)
+			}
+			if _, err := scheduleFiles(mode, "/opt/fs-tpm-attestor", p, time.Hour, 0); err == nil {
+				t.Errorf("%s conf %q accepted", mode, p)
+			}
+		}
+	}
+	for _, every := range []time.Duration{0, -time.Hour, 30 * time.Second, time.Minute + time.Millisecond} {
+		if _, err := scheduleFiles("systemd", "/opt/a", "/opt/c", every, 0); err == nil {
+			t.Errorf("interval %s accepted", every)
+		}
 	}
 }
 
@@ -139,6 +195,19 @@ PCRS="sha256:0,1,4,7"
 	_ = os.WriteFile(conf, []byte(`NODE_ID="og-1"`), 0o600)
 	if _, err := attestConfigFrom(conf); err == nil {
 		t.Fatal("config without collector accepted")
+	}
+	// Regression: an http collector, a malformed pin or PCR selection in the
+	// config was only discovered (or never) at attest time.
+	pin := strings.Repeat("ab", 32)
+	for _, body := range []string{
+		"NODE_ID=a\nCOLLECTOR_URL=http://c:9443\nSERVER_PIN=" + pin,
+		"NODE_ID=a\nCOLLECTOR_URL=https://c:9443\nSERVER_PIN=abc",
+		"NODE_ID=a\nCOLLECTOR_URL=https://c:9443\nSERVER_PIN=" + pin + "\nPCRS=sha256:0,0",
+	} {
+		_ = os.WriteFile(conf, []byte(body), 0o600)
+		if _, err := attestConfigFrom(conf); err == nil {
+			t.Errorf("config accepted:\n%s", body)
+		}
 	}
 }
 

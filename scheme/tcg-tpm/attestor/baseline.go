@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"github.com/veraison/services/scheme/tcg-tpm/wire"
 )
@@ -54,11 +55,14 @@ func baselineFlow(ag tpmAgent, httpc *http.Client, base string) (*wire.BaselineR
 	if err := getJSON(httpc, base+wire.PathBaselineChallenge, &ch); err != nil {
 		return nil, fmt.Errorf("baseline/challenge: %w", err)
 	}
+	if ch.BaselineID == "" {
+		return nil, fmt.Errorf("baseline/challenge: no baseline_id")
+	}
 	nonce, err := decodeNonce(ch.NonceB64)
 	if err != nil {
-		return nil, fmt.Errorf("decoding nonce: %w", err)
+		return nil, fmt.Errorf("baseline/challenge: %w", err)
 	}
-	wireBytes, err := ag.Quote(nonce)
+	ev, err := ag.Quote(nonce)
 	if err != nil {
 		return nil, fmt.Errorf("quote: %w", err)
 	}
@@ -68,9 +72,9 @@ func baselineFlow(ag tpmAgent, httpc *http.Client, base string) (*wire.BaselineR
 	}
 
 	var resp wire.BaselineResponse
-	url := base + wire.PathBaselineMeasurements + "?" + wire.QueryBaselineID + "=" + ch.BaselineID
-	if err := postJSON(httpc, url, wire.BaselineMeasurementsRequest{
-		BundleB64: base64.StdEncoding.EncodeToString(wireBytes),
+	u := base + wire.PathBaselineMeasurements + "?" + url.Values{wire.QueryBaselineID: {ch.BaselineID}}.Encode()
+	if err := postJSON(httpc, u, wire.BaselineMeasurementsRequest{
+		BundleB64: base64.StdEncoding.EncodeToString(ev),
 		AKPubPEM:  akPEM,
 	}, &resp); err != nil {
 		return nil, fmt.Errorf("baseline/measurements: %w", err)

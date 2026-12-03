@@ -4,9 +4,7 @@
 package main
 
 import (
-	"crypto/x509"
 	"encoding/binary"
-	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -37,8 +35,7 @@ type tpmAgent interface {
 	Quote(nonce []byte) ([]byte, error)
 }
 
-// execAgent drives tpm2-tools on the Opengear CM8100. Flag spellings are the common
-// tpm2-tools forms; the device's exact tool versions are confirmed in the lab.
+// execAgent drives tpm2-tools on the Opengear CM8100.
 type execAgent struct {
 	quote      quoteConfig // Quote inputs (node-id, pcrs, ak-ctx, tpm, tool paths)
 	ekCtx      string      // EK context file or persistent handle (for activatecredential)
@@ -73,18 +70,15 @@ func (a *execAgent) EKCertPEM() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("reading EK cert: %w", err)
 	}
-	if block, _ := pem.Decode(data); block != nil {
-		return string(data), nil // already PEM
+	p, err := certPEM(data)
+	if err != nil {
+		return "", fmt.Errorf("EK cert %s: %w", a.ekCertPath, err)
 	}
-	// Assume DER; validate and wrap.
-	if _, err := x509.ParseCertificate(data); err != nil {
-		return "", fmt.Errorf("EK cert is neither PEM nor DER: %w", err)
-	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: data})), nil
+	return string(p), nil
 }
 
 func (a *execAgent) AK() (string, []byte, error) {
-	work, cleanup, err := a.workDir()
+	work, cleanup, err := tempWorkDir(a.quote.work)
 	if err != nil {
 		return "", nil, err
 	}
@@ -109,22 +103,17 @@ func (a *execAgent) AK() (string, []byte, error) {
 }
 
 func (a *execAgent) ActivateCredential(credBlob, secretBlob []byte) ([]byte, error) {
-	work, cleanup, err := a.workDir()
+	blob, err := credentialFile(credBlob, secretBlob)
+	if err != nil {
+		return nil, err
+	}
+	work, cleanup, err := tempWorkDir(a.quote.work)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
 
-	// tpm2_activatecredential -i expects tpm2-tools' versioned credential file: an
-	// 8-byte big-endian header (magic 0xBADCC0DE, version 1) followed by the
-	// TPM2B_ID_OBJECT and TPM2B_ENCRYPTED_SECRET. The collector returns those two
-	// TPM2B blobs; prepend the header so the tool accepts them (it otherwise rejects
-	// the raw blobs with "did not match expected magic").
-	hdr := make([]byte, 8)
-	binary.BigEndian.PutUint32(hdr[0:4], makeCredentialMagic)
-	binary.BigEndian.PutUint32(hdr[4:8], makeCredentialVersion)
 	credFile := filepath.Join(work, "cred.bin")
-	blob := append(append(append([]byte{}, hdr...), credBlob...), secretBlob...)
 	if err := os.WriteFile(credFile, blob, 0o600); err != nil {
 		return nil, fmt.Errorf("writing credential blob: %w", err)
 	}
@@ -151,6 +140,9 @@ func (a *execAgent) ActivateCredential(credBlob, secretBlob []byte) ([]byte, err
 	if err != nil {
 		return nil, fmt.Errorf("reading recovered secret: %w", err)
 	}
+	if len(recovered) == 0 {
+		return nil, fmt.Errorf("tpm2_activatecredential recovered an empty secret")
+	}
 	return recovered, nil
 }
 
@@ -158,15 +150,21 @@ func (a *execAgent) Quote(nonce []byte) ([]byte, error) {
 	return quoteBundle(a.quote, nonce)
 }
 
-// workDir returns the configured working directory or a fresh temp dir with a
-// cleanup func.
-func (a *execAgent) workDir() (string, func(), error) {
-	if a.quote.work != "" {
-		return a.quote.work, func() {}, nil
+// credentialFile builds the file tpm2_activatecredential -i reads: an 8-byte
+// big-endian header (magic, version) then the TPM2B_ID_OBJECT and the
+// TPM2B_ENCRYPTED_SECRET the collector sent. Each blob must be one well-formed,
+// non-empty TPM2B, or the tool would split the concatenation in the wrong place.
+func credentialFile(credBlob, secretBlob []byte) ([]byte, error) {
+	for _, b := range []struct {
+		name string
+		v    []byte
+	}{{"credential blob", credBlob}, {"secret blob", secretBlob}} {
+		if len(b.v) < 3 || int(binary.BigEndian.Uint16(b.v)) != len(b.v)-2 {
+			return nil, fmt.Errorf("%s is not a single non-empty TPM2B (%d bytes)", b.name, len(b.v))
+		}
 	}
-	d, err := os.MkdirTemp("", "fs-tpm-attestor-")
-	if err != nil {
-		return "", nil, fmt.Errorf("creating work dir: %w", err)
-	}
-	return d, func() { _ = os.RemoveAll(d) }, nil
+	out := binary.BigEndian.AppendUint32(nil, makeCredentialMagic)
+	out = binary.BigEndian.AppendUint32(out, makeCredentialVersion)
+	out = append(out, credBlob...)
+	return append(out, secretBlob...), nil
 }

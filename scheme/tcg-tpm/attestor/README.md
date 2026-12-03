@@ -25,9 +25,9 @@ tpm2-tools.
 Create and persist the EK and AK and extract the EK certificate, so a fresh
 CM8100 has the handles and files the other commands take as a precondition.
 The EK is RSA (TCG EK profile; credential activation needs an RSA EK); the AK is
-ECC/sha256/ecdsa, created under the EK whose auth is an endorsement-hierarchy
-policy session (as credential activation uses). The EK certificate is read from
-the TPM's NV index by default (`0x01c00002`, the RSA EK cert on an ST TPM).
+ECC/sha256/ecdsa, created under the EK. The EK certificate is read from the
+TPM's NV index by default (`0x01c00002`, the RSA EK cert on an ST TPM) and must
+parse as x509.
 
 ```bash
 fs-tpm-attestor provision \
@@ -39,11 +39,13 @@ fs-tpm-attestor provision \
   --out-ak-pub  ./ak.pub --out-ak-name ./ak.name
 ```
 
-It runs, in order: `tpm2_createek` → `tpm2_evictcontrol` (EK → `--ek-ctx`);
-`tpm2_nvread` (or `tpm2_getekcertificate`) → validate + wrap the cert to PEM;
-`tpm2_startauthsession --policy-session` → `tpm2_policysecret -c e` →
-`tpm2_createak` → `tpm2_evictcontrol` (AK → `--ak-ctx`). The flags line up with
-`enroll`/`attest`, so provision then enrol with the same paths and handles:
+It runs, in order: `tpm2_createek` → `tpm2_evictcontrol` (EK → `--ek-ctx`) →
+`tpm2_flushcontext -t`; `tpm2_nvread` (or `tpm2_getekcertificate`) → validate
+and write the cert as PEM; `tpm2_createak` (which satisfies the EK's
+endorsement policy itself) → `tpm2_evictcontrol` (AK → `--ak-ctx`) →
+`tpm2_flushcontext -t`. It prints `ek_sha256=<hex>` on stdout for onboarding.
+The flags line up with `enroll`/`attest`, so provision then enrol with the same
+paths and handles:
 
 ```bash
 fs-tpm-attestor enroll --ek-cert ./ek.crt --ek-ctx 0x81010001 --ak-ctx 0x81010002 ...
@@ -58,13 +60,18 @@ leaves the device.
 ```bash
 fs-tpm-attestor enroll \
   --collector      https://collector:9443 \
-  --server-pin     <hex sha256 of collector SPKI> \   # or --server-ca <pem>
+  --server-pin     <hex sha256 of collector SPKI> \   # and/or --server-ca <pem>
   --bootstrap-cert ./bootstrap.crt  --bootstrap-key ./bootstrap.key \
   --ek-cert        ./ek.crt \        # provisioned EK certificate (PEM or DER)
   --ek-ctx         0x81010001 \      # EK handle/context for activatecredential
   --ak-ctx         0x81010002 \
   --out-cert       ./client.crt  --out-key ./client.key
 ```
+
+If the collector offers a different attestor build for this architecture, enroll
+fetches it with the new credential and checks its size and sha-256 against the
+offer before writing it to `<this executable>.new` (`--attestor-out`), or over
+this executable with `--install-attestor`. `--no-fetch-attestor` skips it.
 
 ### `attest` — one attestation round
 
@@ -76,6 +83,26 @@ fs-tpm-attestor attest \
   --pcrs        sha256:0,1,4,15 --ak-ctx 0x81010002
 # prints the EAR
 ```
+
+`attest --config fs-attestor.conf` reads the collector, pin, node id, TPM, PCRs and
+credential paths from the bundle config instead, renews the credential when it is
+within `--renew-before` (24h) of expiry, and with `--every 60m` keeps attesting.
+
+### `schedule` — attest periodically
+
+```bash
+fs-tpm-attestor schedule install --config /opt/og/fs-attestor.conf --every 60m   # or show / remove
+```
+
+Installs a systemd oneshot service and timer where systemd runs, else a
+`/etc/cron.d` entry, else prints the `attest --config --every` command to run
+under the box's init. `--dry-run` prints the files instead. The executable and
+config paths must be absolute and free of spaces, `%` and shell metacharacters,
+since they are written unquoted into the unit or cron line.
+
+### `baseline` — record this device's PCRs as golden (TOFU)
+
+Same flags as `attest`, with `--collector` pointing at the baseline server.
 
 ### `renew` — swap in a fresh credential over the live channel (no TPM)
 
@@ -96,8 +123,17 @@ fs-tpm-attestor quote --node-id og-cm8100-0001 --nonce "<base64>" --out -
 ## Notes
 
 - **Nonce, always the verifier's.** The attestor quotes with the nonce the collector
-  relays from Veraison and never invents one; the scheme fails closed if the quote's
-  `ExtraData` is not the session nonce.
+  relays from Veraison (8 to 64 bytes) and never invents one. It checks the TPM's
+  quote carries that nonce as `ExtraData` before sending it, and the scheme checks
+  again.
+- **Trusting the collector.** `--collector` must be `https://`. `--server-pin` is
+  the hex sha-256 of the collector's SPKI; give a comma-separated list to carry the
+  next key's pin across a rotation. With both `--server-pin` and `--server-ca`,
+  both must pass. TLS 1.3 only; redirects are not followed.
+- **Files.** Keys, certificates, the EK cert, schedule files and delivered builds
+  are written to a temp file and renamed into place, so a crash never leaves a
+  partial file. Keys are `0600`. `--work` is the parent of a per-run temp dir that
+  is removed afterwards.
 - **Persisted AK.** `--ak-ctx` is a persistent handle (`tpm2_evictcontrol` the AK
   there at enrollment) or a context file, so the attestor survives reboots without
   re-creating the key.
