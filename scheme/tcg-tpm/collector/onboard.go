@@ -302,7 +302,7 @@ func (c *collector) handleOnboard(w http.ResponseWriter, r *http.Request, leaf *
 	}
 	req.EKSHA256 = strings.ToLower(strings.TrimSpace(req.EKSHA256))
 	if !admission.IsSHA256Hex(req.EKSHA256) {
-		writeErr(w, http.StatusBadRequest, nil, "ek_sha256 must be the 64-hex sha-256 of the device EK public key")
+		writeErr(w, http.StatusBadRequest, nil, "ek_sha256 must be the 64-hex sha-256 of the device EK public key, or of its EK certificate (foundry's ek_cert_hash)")
 		return
 	}
 	if c.ekAllowlist != nil && !c.ekAllowlist[req.EKSHA256] {
@@ -456,7 +456,7 @@ func (c *collector) handleOnboardRevoke(w http.ResponseWriter, r *http.Request, 
 // must name the EK the device offers, must not outlive the cap on bound
 // credentials, and must not have been used or revoked. It returns a detection
 // to reject with, or nil.
-func (c *collector) checkBootstrapBinding(leaf *x509.Certificate, nodeID, offeredEK string) error {
+func (c *collector) checkBootstrapBinding(leaf *x509.Certificate, nodeID string, offered admission.EKIdentity) error {
 	bound, err := admission.BootstrapEKSHA256(leaf)
 	if err != nil {
 		return c.verifier.Reject(admission.DetectBootstrapCertInvalid, nodeID, "bootstrap EK SAN: %v", err)
@@ -468,9 +468,9 @@ func (c *collector) checkBootstrapBinding(leaf *x509.Certificate, nodeID, offere
 		}
 		return nil
 	}
-	if bound != offeredEK {
+	if !offered.Is(bound) {
 		return c.verifier.Reject(admission.DetectBootstrapEKMismatch, nodeID,
-			"bootstrap credential is bound to EK %s but the device offered EK %s", short(bound), short(offeredEK))
+			"bootstrap credential is bound to EK %s but the device offered EK %s", short(bound), short(offered.SPKI))
 	}
 	// An hour of slack over the cap for issuers that backdate NotBefore.
 	if life := leaf.NotAfter.Sub(leaf.NotBefore); life > admission.MaxBoundBootstrapValidity+time.Hour {

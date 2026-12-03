@@ -55,7 +55,7 @@ off.
 ### Bootstrap credentials
 
 A bootstrap credential that carries an `ek-sha256` SAN is EK-bound: it enrols
-only the TPM it names and only once.
+only the TPM it names (by EK public key or EK certificate hash) and only once.
 Use is recorded in `--onboard-file` whoever minted the credential; without the
 file, single use does not survive a restart. A bound credential valid for more
 than seven days is refused. `--require-bound-bootstrap` refuses unbound ones.

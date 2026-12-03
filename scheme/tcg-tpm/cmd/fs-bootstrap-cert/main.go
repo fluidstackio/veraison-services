@@ -41,7 +41,7 @@ func run() error {
 		caKeyPath  = flag.String("ca-key", "", "bootstrap CA private key, PEM PKCS#8/EC (required)")
 		nodeID     = flag.String("node-id", "", "device identity; becomes the node-id SAN and CN (required)")
 		days       = flag.Int("days", 30, "bootstrap certificate validity in days (keep short; it is renewable); capped at 7 with --ek-sha256")
-		ekSHA256   = flag.String("ek-sha256", "", "bind the credential to this TPM EK (hex sha-256 of the EK public key): single-use, max 7 days")
+		ekSHA256   = flag.String("ek-sha256", "", "bind the credential to this TPM EK (hex sha-256 of the EK public key, or of the EK certificate: foundry's ek_cert_hash): single-use, max 7 days")
 		outCert    = flag.String("out-cert", "", "output path for the bootstrap cert PEM (default bootstrap-<node>.crt)")
 		outKey     = flag.String("out-key", "", "output path for the bootstrap key PEM (default bootstrap-<node>.key)")
 	)

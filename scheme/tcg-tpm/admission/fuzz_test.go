@@ -83,6 +83,9 @@ func FuzzCertificateDER(f *testing.F) {
 		if len(cert.UnhandledCriticalExtensions) != before-sans {
 			t.Fatal("filter dropped an extension other than subjectAltName")
 		}
+		if id, err := NewEKIdentity(cert); err == nil && (!IsSHA256Hex(id.SPKI) || !IsSHA256Hex(id.Cert)) {
+			t.Fatalf("identity %+v", id)
+		}
 		_ = ChainsTo(cert, pool)
 		_ = v.VerifyClient(cert)
 		_, _ = BootstrapEKSHA256(cert)

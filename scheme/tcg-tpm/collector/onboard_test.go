@@ -7,10 +7,13 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -287,6 +290,32 @@ func TestEnroll_BoundBootstrapMustMatchEK(t *testing.T) {
 	resp, _, _ = enrollEK(t, e, legacy, ekPEM)
 	if resp.StatusCode != http.StatusForbidden || detectionOf(t, resp) != string(admission.DetectBootstrapUnbound) {
 		t.Fatalf("require-bound: %s %s", resp.Status, detectionOf(t, resp))
+	}
+}
+
+// Foundry records a TPM as ek_cert_hash, the SHA-256 over the EK certificate
+// DER. That value must work wherever an EK fingerprint is accepted.
+func TestEnroll_FoundryEKCertHashNamesTheEK(t *testing.T) {
+	e := setup(t)
+	withOnboarding(t, e)
+	ekPEM := mkEKCert(t, e.stCA, e.stKey)
+	blk, _ := pem.Decode([]byte(ekPEM))
+	sum := sha256.Sum256(blk.Bytes)
+	certHash := hex.EncodeToString(sum[:])
+
+	bound := mkClientCertEK(t, e.bootstrapCA, e.bootstrapKey, "og-f", certHash)
+	if resp, _, _ := enrollEK(t, e, bound, ekPEM); resp.StatusCode != http.StatusOK {
+		t.Fatalf("bound by certificate hash: %s %s", resp.Status, detectionOf(t, resp))
+	}
+
+	e.c.ekAllowlist = map[string]bool{certHash: true}
+	if resp, _, _ := enrollEK(t, e, bound, ekPEM); resp.StatusCode != http.StatusOK {
+		t.Fatalf("inventory by certificate hash: %s %s", resp.Status, detectionOf(t, resp))
+	}
+	e.c.ekAllowlist = map[string]bool{strings.Repeat("3c", 32): true}
+	resp, _, _ := enrollEK(t, e, bound, ekPEM)
+	if resp.StatusCode != http.StatusForbidden || detectionOf(t, resp) != string(admission.DetectEKNotEndorsed) {
+		t.Fatalf("EK outside inventory: %s %s", resp.Status, detectionOf(t, resp))
 	}
 }
 

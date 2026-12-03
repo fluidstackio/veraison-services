@@ -228,7 +228,7 @@ func (c *collector) handleEnrollEK(w http.ResponseWriter, r *http.Request, leaf 
 		return
 	}
 	lg.OK("verify-ek-chain", "EK cert chains to the ST TPM CA")
-	ekSHA, err := admission.EKSHA256(ekCert.PublicKey)
+	ek, err := admission.NewEKIdentity(ekCert)
 	if err != nil {
 		fail("parse-ek-cert", http.StatusBadRequest, fmt.Errorf("EK public key: %w", err))
 		return
@@ -237,7 +237,7 @@ func (c *collector) handleEnrollEK(w http.ResponseWriter, r *http.Request, leaf 
 	// An EK-bound bootstrap credential must name this very EK, and must not
 	// have been spent or revoked. Checked before endorsement so a moved
 	// credential is reported as what it is, not as an inventory miss.
-	if err := c.checkBootstrapBinding(leaf, nodeID, ekSHA); err != nil {
+	if err := c.checkBootstrapBinding(leaf, nodeID, ek); err != nil {
 		fail("check-bootstrap-binding", http.StatusForbidden, err)
 		return
 	}
@@ -246,12 +246,12 @@ func (c *collector) handleEnrollEK(w http.ResponseWriter, r *http.Request, leaf 
 	switch {
 	case c.ekAllowlist == nil:
 		lg.OK("check-ek-endorsement", "skipped (endorsement checking disabled)")
-	case c.ekAllowlist[ekSHA]:
+	case c.ekAllowlist[ek.SPKI] || c.ekAllowlist[ek.Cert]:
 		lg.OK("check-ek-endorsement", "EK is in the endorsed inventory")
 	default:
 		fail("check-ek-endorsement", http.StatusForbidden,
 			c.verifier.Reject(admission.DetectEKNotEndorsed, nodeID,
-				"EK %s is not in the expected inventory for this device", ekSHA))
+				"EK %s (certificate %s) is not in the expected inventory for this device", ek.SPKI, ek.Cert))
 		return
 	}
 

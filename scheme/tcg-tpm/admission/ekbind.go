@@ -49,6 +49,29 @@ func EKSHA256(ekPub crypto.PublicKey) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// EKIdentity names one TPM by the two fingerprints of its EK. SPKI (EKSHA256)
+// is what client certificates and pins carry. Cert is the SHA-256 over the EK
+// certificate DER, which foundry records as ek_cert_hash. An inventory entry or
+// a bootstrap binding may give either.
+type EKIdentity struct {
+	SPKI string
+	Cert string
+}
+
+// NewEKIdentity computes both fingerprints of an EK certificate.
+func NewEKIdentity(ekCert *x509.Certificate) (EKIdentity, error) {
+	spki, err := EKSHA256(ekCert.PublicKey)
+	if err != nil {
+		return EKIdentity{}, err
+	}
+	return EKIdentity{SPKI: spki, Cert: CertSHA256(ekCert)}, nil
+}
+
+// Is reports whether fp, lowercase hex, is either fingerprint of this EK.
+func (id EKIdentity) Is(fp string) bool {
+	return fp != "" && (fp == id.SPKI || fp == id.Cert)
+}
+
 // CertSHA256 is the hex SHA-256 over a certificate's DER, used to pin the exact
 // client credential (not merely something that chains to the CA).
 func CertSHA256(cert *x509.Certificate) string {

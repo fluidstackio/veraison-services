@@ -66,7 +66,7 @@ func parseFlags() *flags {
 	flag.StringVar(&f.bootstrapCACert, "bootstrap-ca-cert", "", "CA PEM accepted on enroll routes (bootstrap / IDevID) (required)")
 	flag.StringVar(&f.stCACert, "st-ca-cert", "", "ST TPM CA PEM, to chain device EK certs (required)")
 	flag.StringVar(&f.pinFile, "pin-file", "pins.json", "pin registry JSON")
-	flag.StringVar(&f.ekAllowlist, "ek-allowlist", "", "optional file of endorsed EK sha-256 fingerprints, one per line (the ODM/foundry inventory); omit to disable (lab)")
+	flag.StringVar(&f.ekAllowlist, "ek-allowlist", "", "optional file of endorsed EK fingerprints, one lowercase hex sha-256 per line: of the EK public key, or of the EK certificate DER (foundry's ek_cert_hash); omit to disable (lab)")
 	flag.StringVar(&f.eventsFile, "events-file", "", "optional JSONL interaction log for the dashboard; omit to keep events in memory only")
 	flag.StringVar(&f.enrollLogDir, "enroll-log-dir", "", "optional directory for signed per-enrollment transcripts (the collector's own, and devices' uploaded ones); omit to disable")
 	flag.BoolVar(&f.anchorReplace, "replace-anchor-on-reenroll", false, "key each device's AK anchor deterministically so a re-enrollment replaces its prior anchor (one live anchor per node); REQUIRES the Veraison store configured to replace duplicates (store force)")

@@ -306,9 +306,10 @@ func addPoolCerts(pool *x509.CertPool, path string) error {
 	return nil
 }
 
-// loadAllowlist reads endorsed EK fingerprints, one hex sha-256 per line (#
-// comments and blank lines ignored). An empty path returns nil: endorsement
-// checking off, for lab use.
+// loadAllowlist reads endorsed EK fingerprints, one hex sha-256 per line, of the
+// EK public key or the EK certificate (see admission.EKIdentity); # comments and
+// blank lines are ignored. An empty path returns nil: endorsement checking off,
+// for lab use.
 func loadAllowlist(path string) (map[string]bool, error) {
 	if path == "" {
 		return nil, nil
