@@ -53,9 +53,12 @@ type collector struct {
 	// hostVerifier is verifier for the fsattest host routes; its detections
 	// are recorded against those routes' actions.
 	hostVerifier *admission.Verifier
-	veraison     *veraisonClient
-	provision    *provClient // nil = provisioning at enrollment disabled
-	events       *events.Recorder
+	// spireVerifier is verifier for the SPIRE routes; its detections are
+	// recorded against those routes' actions.
+	spireVerifier *admission.Verifier
+	veraison      *veraisonClient
+	provision     *provClient // nil = provisioning at enrollment disabled
+	events        *events.Recorder
 
 	// logDir is where signed per-enrollment transcripts are written (the server's
 	// own, and the client's uploaded one). Empty disables transcript logging.
@@ -89,6 +92,8 @@ type collector struct {
 	pending     ttlMap[*pendingEnroll]     // enroll_id -> challenge
 	attests     ttlMap[*pendingAttest]     // attest_id -> verifier session
 	spdmAttests ttlMap[*pendingSPDMAttest] // SPDM attest_id -> verifier session
+	// spireAttests holds SPIRE attest_id -> verifier session for one node.
+	spireAttests ttlMap[*pendingSPIREAttest]
 }
 
 // pendingEnroll is a credential-activation challenge awaiting the device's reply,

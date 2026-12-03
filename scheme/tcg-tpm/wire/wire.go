@@ -273,3 +273,76 @@ const AttestorVersion = "fs-tpm-attestor/0.2.0"
 
 // QueryArch is the query parameter selecting the attestor build on PathAttestBinary.
 const QueryArch = "arch"
+
+// SPIRE node attestation paths, on the collector's services listener
+// (docs/node-bundle-and-spire.md §3). The SPIRE server's veraison plugin calls
+// them with a services client certificate on behalf of an agent.
+const (
+	// PathSPIREChallenge opens a verifier session for one enrolled node,
+	// refused unless the named certificate is the one pinned for the node.
+	PathSPIREChallenge = "/v1/spire/challenge"
+	// PathSPIREEvidence submits the node's evidence for a challenge (query
+	// QueryAttestID).
+	PathSPIREEvidence = "/v1/spire/evidence"
+)
+
+// SPIREChallengeRequest is the body of POST /v1/spire/challenge.
+type SPIREChallengeRequest struct {
+	// NodeID is the node-id SAN of the agent's per-node certificate.
+	NodeID string `json:"node_id"`
+	// CertSHA256 is the hex sha-256 of that certificate's DER; it must be the
+	// certificate pinned for NodeID.
+	CertSHA256 string `json:"cert_sha256"`
+}
+
+// SPIREChallengeResponse is the 200 body of POST /v1/spire/challenge.
+type SPIREChallengeResponse struct {
+	// AttestID names the challenge: single use, bound to the node and
+	// certificate it was issued for and to the services client that asked.
+	AttestID string `json:"attest_id"`
+	// NonceB64 is the verifier's session nonce, standard base64. The node
+	// quotes over it as ExtraData.
+	NonceB64 string `json:"nonce_b64"`
+	// ExpiresAt is when AttestID stops being accepted.
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// SPIREEvidenceRequest is the body of POST /v1/spire/evidence.
+type SPIREEvidenceRequest struct {
+	// EvidenceB64 is the TCG-TPM CBOR evidence bundle, standard base64.
+	EvidenceB64 string `json:"evidence_b64"`
+	// AKPubPEM is the node's attestation public key, PEM SPKI. Its sha-256
+	// must be the AK fingerprint pinned for the node at enrollment, and the
+	// quote must verify under it.
+	AKPubPEM string `json:"ak_pub_pem"`
+}
+
+// SPIREEvidenceResponse is the 200 body of POST /v1/spire/evidence.
+type SPIREEvidenceResponse struct {
+	// Tier is affirming, warning, contraindicated or none.
+	Tier string `json:"tier"`
+	// EAR is the attestation result the verifier returned, verbatim.
+	EAR json.RawMessage `json:"ear"`
+	// NodeID is the node the evidence was appraised for.
+	NodeID string `json:"node_id"`
+	// EKSHA256 is the EK fingerprint pinned for the node.
+	EKSHA256 string `json:"ek_sha256"`
+	// Platform is the platform class pinned for the node; may be empty.
+	Platform string `json:"platform,omitempty"`
+}
+
+// SPIRESignatureContext prefixes the message the agent signs with its per-node
+// key, so the signature cannot be taken for one in any other protocol.
+const SPIRESignatureContext = "fluidstack-spire-v1"
+
+// SPIRESignedMessage is the message the SPIRE agent signs with its per-node
+// key to prove it holds the key of the certificate it presented:
+// SPIRESignatureContext || 0x00 || attestID || 0x00 || nonce.
+func SPIRESignedMessage(attestID string, nonce []byte) []byte {
+	m := make([]byte, 0, len(SPIRESignatureContext)+len(attestID)+len(nonce)+2)
+	m = append(m, SPIRESignatureContext...)
+	m = append(m, 0)
+	m = append(m, attestID...)
+	m = append(m, 0)
+	return append(m, nonce...)
+}

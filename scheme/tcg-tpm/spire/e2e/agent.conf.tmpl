@@ -1,0 +1,29 @@
+agent {
+  data_dir = "/node/spire-agent"
+  log_level = "DEBUG"
+  server_address = "spire-server.e2e"
+  server_port = "8081"
+  socket_path = "/tmp/spire-agent/public/api.sock"
+  trust_bundle_path = "/e2e/state/bundle.pem"
+  trust_domain = "fluidsec"
+}
+
+plugins {
+  KeyManager "memory" {
+    plugin_data {}
+  }
+  NodeAttestor "veraison" {
+    plugin_cmd = "/e2e/bin/veraison-agent"
+    plugin_data {
+      client_cert = "/node/@CRED@.crt"
+      client_key = "/node/@CRED@.key"
+      tpm = "swtpm:host=127.0.0.1,port=2321"
+      ak_ctx = "0x81010002"
+      pcrs = "sha256:0,1,4,7"
+      attestor = "/e2e/bin/fs-tpm-attestor"
+    }
+  }
+  WorkloadAttestor "unix" {
+    plugin_data {}
+  }
+}

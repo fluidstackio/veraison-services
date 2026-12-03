@@ -39,6 +39,10 @@ const (
 	ActionSPDMEvidence = "spdm.evidence"
 	ActionSPDMRenew    = "spdm.renew"
 
+	// SPIRE node attestation actions (docs/node-bundle-and-spire.md).
+	ActionSPIREChallenge = "spire.challenge"
+	ActionSPIREEvidence  = "spire.evidence"
+
 	ResultOK       = "ok"
 	ResultRejected = "rejected"
 )

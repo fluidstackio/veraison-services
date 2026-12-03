@@ -627,7 +627,8 @@ func aggregate(evs []events.Event, reg *admission.Registry, now time.Time, days,
 	for _, e := range evs {
 		day := e.Time.UTC().Format("2006-01-02")
 		switch {
-		case e.Result == events.ResultOK && (e.Action == events.ActionAttestEvidence || e.Action == events.ActionSPDMEvidence):
+		case e.Result == events.ResultOK && (e.Action == events.ActionAttestEvidence || e.Action == events.ActionSPDMEvidence ||
+			e.Action == events.ActionSPIREEvidence):
 			bump(day, "att")
 			if e.Tier != "" {
 				tierCount[e.Tier]++
