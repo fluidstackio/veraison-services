@@ -25,6 +25,10 @@ type Outcome string
 const (
 	// OutcomeVerified means the signature was checked and is good.
 	OutcomeVerified Outcome = "verified"
+	// OutcomeVerifiedUnanchored means the signature is good against the leaf
+	// key but no trust anchors were supplied. Anyone can mint such a chain, so
+	// it is not a device verdict.
+	OutcomeVerifiedUnanchored Outcome = "verified_unanchored"
 	// OutcomeUnverifiableTranscript means the signature could not be checked
 	// through this path, and nothing is claimed about its validity.
 	OutcomeUnverifiableTranscript Outcome = "unverifiable_transcript"
@@ -32,6 +36,12 @@ const (
 	// could not be trusted for a structural reason.
 	OutcomeFailed Outcome = "failed"
 )
+
+// SignatureGood reports whether the signature verified against the leaf key,
+// anchored or not.
+func (o Outcome) SignatureGood() bool {
+	return o == OutcomeVerified || o == OutcomeVerifiedUnanchored
+}
 
 // NonceBinding records whether the verifier's nonce reached the signed
 // transcript, which is what freshness rests on.
@@ -149,18 +159,14 @@ func ClassifyNonce(sent, inTranscript []byte) NonceBinding {
 	return NonceBindingSubstituted
 }
 
-func failed(reason string, args ...any) (Result, error) {
-	return Result{Outcome: OutcomeFailed, Reason: fmt.Sprintf(reason, args...)}, nil
-}
-
 // Verify parses a MEASUREMENTS response and attempts offline signature
 // verification.
 //
 // A returned error is a problem with the inputs, such as an algorithm this build
 // cannot handle. A verification that ran and did not succeed is a Result with a
 // non-verified Outcome and no error, because "this device failed appraisal" is
-// an answer rather than a malfunction. The one exception is a nonce mismatch,
-// which is returned as an error so that no caller can treat it as a soft result.
+// an answer rather than a malfunction. The nonce binding counts only once the
+// signature over the bytes that carry it has verified.
 func Verify(in Input) (Result, error) {
 	alg, err := ResolveAlgorithm(in.SigningAlgorithm, in.HashingAlgorithm)
 	if err != nil {
@@ -169,7 +175,7 @@ func Verify(in Input) (Result, error) {
 
 	payload, err := ParsePayload(in.Response, alg.SigLen)
 	if err != nil {
-		return Result{Outcome: OutcomeFailed, Algorithm: alg.Name, Reason: err.Error()}, nil
+		return Result{Outcome: OutcomeFailed, Algorithm: alg.Name, NonceBinding: NonceBindingUnverifiable, Reason: err.Error()}, nil //nolint:nilerr // a verdict, per the contract above
 	}
 	m := payload.Final
 
@@ -179,13 +185,32 @@ func Verify(in Input) (Result, error) {
 		Blocks:           len(m.Blocks),
 		Measurements:     m,
 		RequestPrepended: payload.RequestPrepended,
+		// Set from the request nonce only once the signature verifies.
+		NonceBinding: NonceBindingUnverifiable,
 	}
 
 	// Freshness is decided by the requester nonce inside the transcript. The
 	// response nonce is the responder's own and would never match, so checking
 	// against it would fail on healthy hardware.
-	res.NonceBinding = ClassifyNonce(in.Nonce, payload.RequestNonce)
-	res.NonceMatched = res.NonceBinding == NonceBindingVerifier
+	binding := ClassifyNonce(in.Nonce, payload.RequestNonce)
+
+	// The gate below reads the version byte before any signature check, so a
+	// response whose version disagrees with its own request has been altered.
+	if payload.RequestPrepended && len(payload.FinalRequest) > 0 && Version(payload.FinalRequest[0]) != m.Version {
+		return res.fail("request version %s and response version %s disagree", Version(payload.FinalRequest[0]), m.Version)
+	}
+
+	// The version gate. A 1.2+ responder reached over Redfish cannot have its
+	// transcript rebuilt, so no signature claim is made at all, not even a failed
+	// one. It runs before the chain check, so a chainless 1.2 target is
+	// unverifiable rather than failed.
+	if !m.Version.TranscriptReconstructible() {
+		res.Outcome = OutcomeUnverifiableTranscript
+		res.Reason = fmt.Sprintf(
+			"SPDM %s covers the VCA exchange in L1/L2, which Redfish does not expose; the signature cannot be checked through this path",
+			m.Version)
+		return res, nil
+	}
 
 	leaf, chainErr := verifyChain(in.CertChain, in.TrustAnchors, in.Now)
 	if leaf == nil {
@@ -202,17 +227,6 @@ func Verify(in Input) (Result, error) {
 		res.ChainVerified = true
 	}
 
-	// The version gate. A 1.2+ responder reached over Redfish cannot have its
-	// transcript rebuilt, so no signature claim is made at all — not even a
-	// failed one, which would imply the check was meaningful.
-	if !m.Version.TranscriptReconstructible() {
-		res.Outcome = OutcomeUnverifiableTranscript
-		res.Reason = fmt.Sprintf(
-			"SPDM %s covers the VCA exchange in L1/L2, which Redfish does not expose; the signature cannot be checked through this path",
-			m.Version)
-		return res, nil
-	}
-
 	// When the responder returned the request bytes, the transcript is given
 	// rather than inferred: no assumption about the request encoding, and no
 	// assumption that the responder used a fresh SPDM context. Only fall back to
@@ -225,7 +239,14 @@ func Verify(in Input) (Result, error) {
 
 	pub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
 	if !ok {
-		return failed("responder leaf key is %T, not ECDSA", leaf.PublicKey)
+		return res.fail("responder leaf key is %T, not ECDSA", leaf.PublicKey)
+	}
+	if leaf.IsCA {
+		return res.fail("responder leaf certificate is a CA certificate")
+	}
+	// The negotiated algorithm fixes the curve.
+	if size := (pub.Curve.Params().BitSize + 7) / 8; size*2 != alg.SigLen {
+		return res.fail("responder leaf key is on %s, which does not match %s", pub.Curve.Params().Name, alg.Name)
 	}
 	res.PriorExchanges = len(payload.Prior)
 
@@ -256,7 +277,13 @@ func Verify(in Input) (Result, error) {
 				if i > 0 {
 					res.PriorExchanges++
 				}
+				res.NonceBinding = binding
+				res.NonceMatched = binding == NonceBindingVerifier
 				res.Outcome = OutcomeVerified
+				if !res.ChainVerified {
+					res.Outcome = OutcomeVerifiedUnanchored
+					res.Reason = "signature good against the supplied chain, which was not checked against any trust anchor"
+				}
 				return res, nil
 			}
 		}
@@ -265,6 +292,14 @@ func Verify(in Input) (Result, error) {
 	res.Outcome = OutcomeFailed
 	res.Reason = "signature does not verify over the reconstructed L1/L2 transcript"
 	return res, nil
+}
+
+// fail returns r as a failure with the given reason, keeping what was already
+// established about the response.
+func (r Result) fail(format string, args ...any) (Result, error) {
+	r.Outcome = OutcomeFailed
+	r.Reason = fmt.Sprintf(format, args...)
+	return r, nil
 }
 
 // verifyChain parses the DER chain and, when anchors are supplied, builds a path

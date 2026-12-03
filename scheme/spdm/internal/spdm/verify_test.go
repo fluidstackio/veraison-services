@@ -187,8 +187,62 @@ func TestVerify(t *testing.T) {
 
 		res, err := Verify(in)
 		require.NoError(t, err)
-		assert.Equal(t, OutcomeVerified, res.Outcome, "the signature still checks out")
-		assert.False(t, res.ChainVerified, "but nothing anchored it")
+		assert.Equal(t, OutcomeVerifiedUnanchored, res.Outcome, "the signature checks out, but nothing anchored it")
+		assert.False(t, res.ChainVerified)
+	})
+
+	t.Run("a prepended nonce is not reported as bound when the signature fails", func(t *testing.T) {
+		nonce := zeroNonce()
+		nonce[0] = 0x42
+		resp := r.Build(t, spdmtest.Options{Nonce: nonce, CorruptRecord: true})
+		blob := append(spdmtest.GetMeasurementsRequest(0x11, OperationAllBlocks, 0, nonce), resp...)
+
+		res, err := Verify(input(r, blob, nonce))
+		require.NoError(t, err)
+		assert.Equal(t, OutcomeFailed, res.Outcome)
+		assert.Equal(t, NonceBindingUnverifiable, res.NonceBinding)
+		assert.False(t, res.NonceMatched)
+	})
+
+	t.Run("a prepended nonce is bound once the signature verifies", func(t *testing.T) {
+		nonce := zeroNonce()
+		nonce[0] = 0x42
+		resp := r.Build(t, spdmtest.Options{Nonce: nonce})
+		blob := append(spdmtest.GetMeasurementsRequest(0x11, OperationAllBlocks, 0, nonce), resp...)
+
+		res, err := Verify(input(r, blob, nonce))
+		require.NoError(t, err)
+		assert.Equal(t, OutcomeVerified, res.Outcome)
+		assert.Equal(t, NonceBindingVerifier, res.NonceBinding)
+		assert.True(t, res.NonceMatched)
+	})
+
+	t.Run("a response version that disagrees with its request fails", func(t *testing.T) {
+		nonce := zeroNonce()
+		resp := r.Build(t, spdmtest.Options{Nonce: nonce, VersionByte: 0x12})
+		blob := append(spdmtest.GetMeasurementsRequest(0x11, OperationAllBlocks, 0, nonce), resp...)
+
+		res, err := Verify(input(r, blob, nonce))
+		require.NoError(t, err)
+		assert.Equal(t, OutcomeFailed, res.Outcome, "a 0x12 byte must not turn a failure into unverifiable")
+	})
+
+	t.Run("a chainless 1.2 target is unverifiable, not failed", func(t *testing.T) {
+		nonce := zeroNonce()
+		in := input(r, r.Build(t, spdmtest.Options{Nonce: nonce, VersionByte: 0x12}), nonce)
+		in.CertChain = nil
+
+		res, err := Verify(in)
+		require.NoError(t, err)
+		assert.Equal(t, OutcomeUnverifiableTranscript, res.Outcome)
+	})
+
+	t.Run("an unparseable payload reports no nonce binding", func(t *testing.T) {
+		in := input(r, []byte{0x11, 0x60, 0, 0}, zeroNonce())
+		res, err := Verify(in)
+		require.NoError(t, err)
+		assert.Equal(t, OutcomeFailed, res.Outcome)
+		assert.Equal(t, NonceBindingUnverifiable, res.NonceBinding)
 	})
 
 	t.Run("an empty chain fails", func(t *testing.T) {
