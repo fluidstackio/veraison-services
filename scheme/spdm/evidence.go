@@ -20,8 +20,35 @@ var ErrSchema = errors.New("evidence bundle schema error")
 // but it is reported so a collection taken with verification disabled is
 // visible in the result.
 type TransportTrust struct {
-	Mode     string `cbor:"1,keyasint" json:"mode"`
-	Verified bool   `cbor:"2,keyasint" json:"verified"`
+	Mode             string `cbor:"1,keyasint" json:"mode"`
+	Verified         bool   `cbor:"2,keyasint" json:"verified"`
+	ServerCertSHA256 string `cbor:"4,keyasint,omitempty" json:"server_cert_sha256,omitempty"`
+}
+
+// validate refuses a record whose mode and verified flag disagree, so the
+// transport claims this scheme reports are ones fsattest itself would accept.
+func (t TransportTrust) validate() error {
+	switch t.Mode {
+	case "":
+		if t.Verified {
+			return fmt.Errorf("%w: transport_trust claims verified with no mode", ErrSchema)
+		}
+	case "insecure_skip_verify":
+		if t.Verified {
+			return fmt.Errorf("%w: transport_trust mode insecure_skip_verify cannot be verified", ErrSchema)
+		}
+	case "ca_bundle", "system_roots":
+		if !t.Verified {
+			return fmt.Errorf("%w: transport_trust mode %s must be verified", ErrSchema, t.Mode)
+		}
+	case "pinned":
+		if !t.Verified || t.ServerCertSHA256 == "" {
+			return fmt.Errorf("%w: transport_trust mode pinned must be verified and name the pinned leaf", ErrSchema)
+		}
+	default:
+		return fmt.Errorf("%w: transport_trust mode %q is not known", ErrSchema, t.Mode)
+	}
+	return nil
 }
 
 // Bundle is one SPDM target's evidence, as fsattest collects it over Redfish.
@@ -94,7 +121,7 @@ func (b *Bundle) validate() error {
 	if b.SlotID < 0 || b.SlotID > 0x0F {
 		return fmt.Errorf("%w: slot_id %d out of range", ErrSchema, b.SlotID)
 	}
-	return nil
+	return b.TransportTrust.validate()
 }
 
 // operation is the GET_MEASUREMENTS Param2 the collector requested, which the
