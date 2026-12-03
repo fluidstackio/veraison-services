@@ -53,3 +53,7 @@ perf/reports/2025-02/images/weights
 # tools-bin directory is created automatically when running make. It contains
 # pre-built tools needs for the make process (such as golanci-lint)
 tools-bin/*
+
+# Locally built tcg-tpm binaries
+/fs-attestz-bridge
+/bin/
