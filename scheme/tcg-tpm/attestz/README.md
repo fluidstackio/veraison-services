@@ -92,7 +92,8 @@ fs-attestz-bridge enroll --inventory switches.json --state-dir ./state \
   --vendor-ca arista-device-ca.pem --owner-ca-cert owner.crt --owner-ca-key owner.key \
   --client-cert bridge.crt --client-key bridge.key \
   --provision-url https://veraison:9443 --veraison-ca veraison-root.pem \
-  --veraison-client-cert v.crt --veraison-client-key v.key --replace-anchor-on-reenroll
+  --veraison-client-cert v.crt --veraison-client-key v.key --replace-anchor-on-reenroll \
+  --provision-signing-key corim-signer.key --provision-signing-cert corim-signer.crt  # or --provision-unsigned
 # 3. Baseline a known-good switch of each class (TOFU; re-run per EOS upgrade)
 fs-attestz-bridge baseline --force wdl2-leaf1a ... (same Veraison flags)
 # 4. Attest on a schedule; EAR tiers go to --events-file for fs-dash-export

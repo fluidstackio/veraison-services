@@ -62,6 +62,11 @@ type flags struct {
 	veraisonClientCert string
 	veraisonClientKey  string
 	replaceAnchor      bool
+	corimSigningKey    string
+	corimSigningCert   string
+	corimUnsigned      bool
+	provisionUser      string
+	provisionPWFile    string
 
 	eventsFile string
 	rpcTimeout time.Duration
@@ -168,6 +173,11 @@ func bindFlags(fs *flag.FlagSet, cmd string) *flags {
 	fs.StringVar(&f.veraisonClientCert, "veraison-client-cert", "", "bridge's client cert to Veraison, PEM")
 	fs.StringVar(&f.veraisonClientKey, "veraison-client-key", "", "bridge's client key to Veraison, PEM")
 	fs.BoolVar(&f.replaceAnchor, "replace-anchor-on-reenroll", false, "key the AK anchor deterministically by node-id so re-enrollment replaces the prior anchor (needs the Veraison store's force option)")
+	fs.StringVar(&f.corimSigningKey, "provision-signing-key", "", "PEM private key that signs provisioned CoRIMs (COSE_Sign1, application/rim+cose)")
+	fs.StringVar(&f.corimSigningCert, "provision-signing-cert", "", "PEM certificate of --provision-signing-key, followed by any intermediates")
+	fs.BoolVar(&f.corimUnsigned, "provision-unsigned", false, "post CoRIMs unsigned (application/rim+cbor); only a Veraison without require-signed-corim takes them")
+	fs.StringVar(&f.provisionUser, "provision-user", "", "HTTP basic-auth user for the provisioning service; omit for none")
+	fs.StringVar(&f.provisionPWFile, "provision-password-file", "", "file holding the basic-auth password for --provision-user")
 	fs.StringVar(&f.eventsFile, "events-file", "", "append-only JSONL interaction log for fs-dash-export; omit for stderr only")
 	fs.DurationVar(&f.rpcTimeout, "rpc-timeout", 30*time.Second, "per-RPC timeout to a switch")
 	fs.DurationVar(&f.validity, "owner-cert-validity", 90*24*time.Hour, "oIAK/oIDevID lifetime")
@@ -388,6 +398,9 @@ func newBridge(f *flags, st *State) (*bridge, error) {
 			return nil, err
 		}
 		b.ver = verifier.New(httpc, f.veraisonURL, f.provisionURL)
+		if err := configureProvisioning(b.ver, f); err != nil {
+			return nil, err
+		}
 	}
 
 	rec, err := events.NewRecorder(f.eventsFile, 1000)

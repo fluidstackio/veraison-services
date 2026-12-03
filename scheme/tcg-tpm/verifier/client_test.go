@@ -5,15 +5,24 @@ package verifier
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/veraison/corim/corim"
 	"github.com/veraison/services/scheme/tcg-tpm/bundle"
+	"github.com/veraison/services/scheme/tcg-tpm/corimsign"
 )
 
 func newTestClient(t *testing.T, h http.Handler) (*Client, *httptest.Server) {
@@ -124,6 +133,8 @@ func TestSubmitCoRIM(t *testing.T) {
 		_, _ = io.WriteString(w, status)
 	}))
 
+	require.ErrorContains(t, c.SubmitCoRIM(context.Background(), []byte{0xd9, 0x01, 0xf5}), "no CoRIM signer")
+	c.WithUnsignedCoRIMs()
 	require.NoError(t, c.SubmitCoRIM(context.Background(), []byte{0xd9, 0x01, 0xf5}))
 	require.Equal(t, "/endorsement-provisioning/v1/submit", gotPath)
 	require.True(t, strings.HasPrefix(gotCT, `application/rim+cbor; profile="`+Profile+`"`), gotCT)
@@ -140,6 +151,41 @@ func TestSubmitCoRIM(t *testing.T) {
 
 	err = New(nil, "https://v.example", "").SubmitCoRIM(context.Background(), []byte{0xd9})
 	require.ErrorContains(t, err, "provisioning")
+}
+
+func TestSubmitCoRIM_SignedWithBasicAuth(t *testing.T) {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Lab CoRIM Signer"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	require.NoError(t, err)
+	cert, _ := x509.ParseCertificate(der)
+	signer, err := corimsign.New(key, []*x509.Certificate{cert})
+	require.NoError(t, err)
+
+	var gotCT, gotUser, gotPW string
+	var gotBody []byte
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCT = r.Header.Get("Content-Type")
+		gotUser, gotPW, _ = r.BasicAuth()
+		gotBody, _ = io.ReadAll(r.Body)
+		_, _ = io.WriteString(w, `{"status":"success"}`)
+	}))
+	c.WithCoRIMSigner(signer).WithProvisioningBasicAuth("provisioner", "s3cret")
+
+	ak, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	anchor, err := BuildAKAnchorCoRIM("node-1", "lab/swtpm", ak.Public(), false)
+	require.NoError(t, err)
+	require.NoError(t, c.SubmitCoRIM(context.Background(), anchor))
+	require.Equal(t, `application/rim+cose; profile="`+Profile+`"`, gotCT)
+	require.Equal(t, "provisioner", gotUser)
+	require.Equal(t, "s3cret", gotPW)
+	sc, err := corim.UnmarshalAndValidateSignedCorimFromCBOR(gotBody)
+	require.NoError(t, err)
+	require.NoError(t, sc.Verify(key.Public()))
 }
 
 func TestMTLSHTTPClient_RequiresTrustSource(t *testing.T) {

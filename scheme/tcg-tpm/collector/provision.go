@@ -9,13 +9,17 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/veraison/corim/comid"
 	"github.com/veraison/corim/corim"
+
+	"github.com/veraison/services/scheme/tcg-tpm/corimsign"
 )
 
 // Provisioning constants. The profile mirrors the scheme's ProfileString
@@ -117,31 +121,85 @@ func buildAKAnchorCoRIM(nodeID, class string, akPub crypto.PublicKey, replace bo
 }
 
 // provClient submits endorsement CoRIMs to Veraison's provisioning service over the
-// collector's mTLS identity.
+// collector's mTLS identity, and with HTTP basic auth when the service asks for it.
 type provClient struct {
 	http *http.Client
 	url  string
+	// signer wraps each CoRIM in COSE_Sign1 (application/rim+cose).
+	signer *corimsign.Signer
+	// unsigned posts bare CoRIMs (application/rim+cbor) when there is no
+	// signer; a store with require-signed-corim refuses them.
+	unsigned bool
+	// user and password are HTTP basic-auth credentials; empty user sends none.
+	user, password string
 }
 
 func newProvClient(httpc *http.Client, base string) *provClient {
 	return &provClient{http: httpc, url: strings.TrimRight(base, "/")}
 }
 
-// submit POSTs an unsigned CoRIM and reports whether provisioning succeeded.
-// Only a 2xx whose JSON body says status success (or complete) counts, so
-// enrollment fails closed when the anchor did not land or the answer is unclear.
+// newProvClientFromFlags builds the provisioning client: the Veraison mTLS
+// identity, the provisioning service's own CA or pin when given (else
+// Veraison's), the CoRIM signer, and basic auth.
+func newProvClientFromFlags(f *flags) (*provClient, error) {
+	ca, pin := f.provisionCA, f.provisionPin
+	if ca == "" && pin == "" {
+		ca, pin = f.veraisonCA, f.veraisonPin
+	}
+	httpc, err := mtlsHTTPClient(f.veraisonClientCert, f.veraisonClientKey, ca, pin)
+	if err != nil {
+		return nil, err
+	}
+	p := newProvClient(httpc, f.provisionURL)
+	p.unsigned = f.provisionUnsigned
+	if f.provisionSigningKey != "" {
+		if p.signer, err = corimsign.LoadFiles(f.provisionSigningKey, f.provisionSigningCert); err != nil {
+			return nil, err
+		}
+	}
+	if f.provisionUser != "" {
+		pw, err := os.ReadFile(f.provisionPasswordFile)
+		if err != nil {
+			return nil, fmt.Errorf("--provision-password-file: %w", err)
+		}
+		p.user, p.password = f.provisionUser, strings.TrimRight(string(pw), "\r\n")
+		if p.password == "" {
+			return nil, errors.New("--provision-password-file is empty")
+		}
+	}
+	return p, nil
+}
+
+// submit signs a CoRIM (or, with unsigned set, posts it bare) and reports
+// whether provisioning succeeded. Only a 2xx whose JSON body says status success
+// (or complete) counts, so enrollment fails closed when the anchor did not land
+// or the answer is unclear.
 func (p *provClient) submit(corimCBOR []byte) error {
-	req, err := http.NewRequest(http.MethodPost, p.url+provSubmitPath, bytes.NewReader(corimCBOR))
+	body, contentType := corimCBOR, corimsign.ContentType(false, provProfile)
+	switch {
+	case p.signer != nil:
+		signed, err := p.signer.Sign(corimCBOR)
+		if err != nil {
+			return fmt.Errorf("signing CoRIM: %w", err)
+		}
+		body, contentType = signed, corimsign.ContentType(true, provProfile)
+	case !p.unsigned:
+		return errors.New("no CoRIM signing key configured (--provision-signing-key/--provision-signing-cert), and unsigned submission is not enabled")
+	}
+	req, err := http.NewRequest(http.MethodPost, p.url+provSubmitPath, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", fmt.Sprintf(`%s; profile="%s"`, provMediaType, provProfile))
+	req.Header.Set("Content-Type", contentType)
+	if p.user != "" {
+		req.SetBasicAuth(p.user, p.password)
+	}
 	resp, err := p.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("submitting CoRIM: %w", err)
 	}
 	defer resp.Body.Close()
-	body, err := readResponse(resp)
+	body, err = readResponse(resp)
 	if err != nil {
 		return fmt.Errorf("provisioning: %w", err)
 	}
@@ -156,7 +214,18 @@ func (p *provClient) submit(corimCBOR []byte) error {
 		return fmt.Errorf("provisioning answered %s without a readable status: %s", resp.Status, excerpt(body))
 	}
 	if !strings.EqualFold(r.Status, "success") && !strings.EqualFold(r.Status, "complete") {
-		return fmt.Errorf("provisioning status %q: %q", r.Status, r.FailureReason)
+		return fmt.Errorf("provisioning status %q: %q%s", r.Status, r.FailureReason, duplicateHint(r.FailureReason))
 	}
 	return nil
+}
+
+// duplicateHint explains a refusal of a second CoRIM under one manifest ID.
+// Veraison's store refuses it, identical or not, unless its force option is
+// on, and the provisioning API has no way to withdraw the first.
+func duplicateHint(reason string) string {
+	if !strings.Contains(reason, "already in store") {
+		return ""
+	}
+	return " (the Veraison store keeps the first CoRIM under a manifest ID and has no withdraw API: " +
+		"use per-enrollment anchor IDs, the default, or enable the store's force option before --replace-anchor-on-reenroll)"
 }

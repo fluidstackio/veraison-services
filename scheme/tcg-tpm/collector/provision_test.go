@@ -112,14 +112,14 @@ func TestProvClientSubmit(t *testing.T) {
 		_, _ = io.WriteString(w, `{"status":"success"}`)
 	}))
 	defer okSrv.Close()
-	if err := newProvClient(okSrv.Client(), okSrv.URL).submit([]byte("corim")); err != nil {
+	if err := unsignedProvClient(okSrv.Client(), okSrv.URL).submit([]byte("corim")); err != nil {
 		t.Fatalf("submit should succeed: %v", err)
 	}
 
 	// Regression: a 2xx that does not say success is not taken as one.
 	for _, body := range []string{"", "not json", `{}`, `{"status":"processing"}`} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) }))
-		if err := newProvClient(srv.Client(), srv.URL).submit([]byte("corim")); err == nil {
+		if err := unsignedProvClient(srv.Client(), srv.URL).submit([]byte("corim")); err == nil {
 			t.Errorf("submit succeeded on 200 %q", body)
 		}
 		srv.Close()
@@ -128,7 +128,7 @@ func TestProvClientSubmit(t *testing.T) {
 	// 500 is a failure.
 	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }))
 	defer badSrv.Close()
-	if err := newProvClient(badSrv.Client(), badSrv.URL).submit([]byte("corim")); err == nil {
+	if err := unsignedProvClient(badSrv.Client(), badSrv.URL).submit([]byte("corim")); err == nil {
 		t.Fatal("submit should fail on 500")
 	}
 
@@ -137,7 +137,7 @@ func TestProvClientSubmit(t *testing.T) {
 		_, _ = io.WriteString(w, `{"status":"failed","failure-reason":"bad corim"}`)
 	}))
 	defer failSrv.Close()
-	if err := newProvClient(failSrv.Client(), failSrv.URL).submit([]byte("corim")); err == nil {
+	if err := unsignedProvClient(failSrv.Client(), failSrv.URL).submit([]byte("corim")); err == nil {
 		t.Fatal("submit should fail on status=failed")
 	}
 }
@@ -186,7 +186,7 @@ func TestEnrollActivate_ProvisionsThenIssues(t *testing.T) {
 		_, _ = io.WriteString(w, `{"status":"success"}`)
 	}))
 	defer provSrv.Close()
-	e.c.provision = newProvClient(provSrv.Client(), provSrv.URL)
+	e.c.provision = unsignedProvClient(provSrv.Client(), provSrv.URL)
 
 	boot := mkClientCert(t, e.bootstrapCA, e.bootstrapKey, "og-prov")
 	secret := primeActivate(t, e, "e1", "og-prov", boot)
@@ -209,7 +209,7 @@ func TestEnrollActivate_ProvisionFailClosed(t *testing.T) {
 	e := setup(t)
 	provSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }))
 	defer provSrv.Close()
-	e.c.provision = newProvClient(provSrv.Client(), provSrv.URL)
+	e.c.provision = unsignedProvClient(provSrv.Client(), provSrv.URL)
 
 	boot := mkClientCert(t, e.bootstrapCA, e.bootstrapKey, "og-fail")
 	secret := primeActivate(t, e, "e2", "og-fail", boot)

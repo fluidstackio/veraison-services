@@ -41,10 +41,33 @@ func TestFlagsValidate(t *testing.T) {
 		"zero enroll ttl":   func(f *flags) { f.enrollTTL = 0 },
 		"long attest ttl":   func(f *flags) { f.attestTTL = 2 * time.Hour },
 		"shell in url":      func(f *flags) { f.publicURL = `https://x/$(reboot)` },
+		"provisioning neither signed nor unsigned": func(f *flags) { f.provisionURL = "https://v:9443" },
+		"signing key without cert": func(f *flags) {
+			f.provisionURL, f.provisionSigningKey = "https://v:9443", "k"
+		},
+		"signed and unsigned": func(f *flags) {
+			f.provisionURL, f.provisionSigningKey, f.provisionSigningCert, f.provisionUnsigned = "https://v:9443", "k", "c", true
+		},
+		"user without password": func(f *flags) {
+			f.provisionURL, f.provisionUnsigned, f.provisionUser = "https://v:9443", true, "provisioner"
+		},
 	} {
 		bad := *ok
 		mutate(&bad)
 		assert.Errorf(t, bad.validate(), "expected error: %s", name)
+	}
+
+	for name, mutate := range map[string]func(*flags){
+		"signed provisioning": func(f *flags) {
+			f.provisionURL, f.provisionSigningKey, f.provisionSigningCert = "https://v:9443", "k", "c"
+		},
+		"unsigned provisioning with basic auth": func(f *flags) {
+			f.provisionURL, f.provisionUnsigned, f.provisionUser, f.provisionPasswordFile = "https://v:9443", true, "p", "pw"
+		},
+	} {
+		good := *ok
+		mutate(&good)
+		assert.NoErrorf(t, good.validate(), "expected no error: %s", name)
 	}
 }
 

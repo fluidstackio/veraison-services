@@ -41,6 +41,9 @@ fs-tpm-baseline \
   --provision-url      https://VERAISON:9443 \     # Veraison provisioning
   --veraison-ca        ./pki/veraison-ca.crt \     # or --veraison-pin <hex spki>
   --veraison-client-cert ./pki/vclient.crt --veraison-client-key ./pki/vclient.key \
+  --provision-signing-key ./pki/corim-signer.key \  # signs CoRIMs (rim+cose); or --provision-unsigned
+  --provision-signing-cert ./pki/corim-signer.crt \
+  [--provision-user provisioner --provision-password-file ./provisioner.password] \
   --tofu-file          ./tofu.json \
   [--force]            # re-baseline a class that already has golden PCRs
 ```
