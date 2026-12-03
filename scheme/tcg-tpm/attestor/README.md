@@ -55,7 +55,10 @@ fs-tpm-attestor enroll --ek-cert ./ek.crt --ek-ctx 0x81010001 --ak-ctx 0x8101000
 
 Present the bootstrap/IDevID credential, prove the TPM via credential activation,
 and receive a per-device EK-bound cert. The client key is generated here and never
-leaves the device.
+leaves the device. Enroll sends the AK's TPM public area with its name and PEM
+(`tpm2_readpublic -f tss`), and checks first that the name is that area's and that
+the AK is a restricted, non-exportable signing key, so the collector can run with
+`--require-ak-public`.
 
 ```bash
 fs-tpm-attestor enroll \

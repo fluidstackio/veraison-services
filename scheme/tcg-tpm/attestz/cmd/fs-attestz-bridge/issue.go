@@ -176,7 +176,7 @@ func serveIssue(ctx context.Context, addr, certPath, keyPath string, i *issuer) 
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           i.handler(),
-		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}},
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}},
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	errc := make(chan error, 1)

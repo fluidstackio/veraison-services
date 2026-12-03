@@ -20,7 +20,7 @@ import (
 // complete the handshake and be refused by the servicesOnly middleware (a 403),
 // exercising the application-layer check that also guards the route-group
 // deployment. The production separate listener trusts the services CA alone.
-func setupServices(t *testing.T) (*endorsementStore, *httptest.Server, func(tls.Certificate) *http.Client, tls.Certificate, tls.Certificate) {
+func setupServices(t testing.TB) (*endorsementStore, *httptest.Server, func(tls.Certificate) *http.Client, tls.Certificate, tls.Certificate) {
 	t.Helper()
 	servicesCA, servicesKey := mkCA(t, "services")
 	otherCA, otherKey := mkCA(t, "other")

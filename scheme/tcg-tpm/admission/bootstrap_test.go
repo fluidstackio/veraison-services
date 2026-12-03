@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-func testCA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey) {
+func testCA(t testing.TB) (*x509.Certificate, *ecdsa.PrivateKey) {
 	t.Helper()
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{

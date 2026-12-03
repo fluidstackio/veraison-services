@@ -84,7 +84,7 @@ func newOnboardClient(f *flags) (*onboardClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("onboard client credential: %w", err)
 	}
-	tc := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool, Certificates: []tls.Certificate{cert}}
+	tc := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool, Certificates: []tls.Certificate{cert}}
 	return &onboardClient{
 		http:     &http.Client{Timeout: 120 * time.Second, Transport: &http.Transport{TLSClientConfig: tc}},
 		base:     strings.TrimRight(f.onboardURL, "/"),

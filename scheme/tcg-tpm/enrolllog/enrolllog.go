@@ -159,6 +159,11 @@ func Seal(t Transcript, signer crypto.Signer, signerCertPEM []byte, label string
 	if err != nil {
 		return nil, fmt.Errorf("marshalling transcript: %w", err)
 	}
+	// Commit to the form Verify recomputes: a first marshal writes invalid UTF-8
+	// as an escape that a decode and re-marshal does not reproduce.
+	if raw, err = canonicalTranscript(raw); err != nil {
+		return nil, err
+	}
 	digest := sha256.Sum256(raw)
 
 	alg, err := sigAlg(signer.Public())

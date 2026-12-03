@@ -23,6 +23,7 @@ import (
 
 	"github.com/veraison/services/scheme/tcg-tpm/admission"
 	"github.com/veraison/services/scheme/tcg-tpm/credactivation"
+	"github.com/veraison/services/scheme/tcg-tpm/enrolllog"
 	"github.com/veraison/services/scheme/tcg-tpm/wire"
 )
 
@@ -101,18 +102,27 @@ func TestAKAnchorCoRIM_DeterministicPerNode(t *testing.T) {
 }
 
 func TestProvClientSubmit(t *testing.T) {
-	// Success: 200, no body.
+	// Success: 200 with status success.
 	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want := fmt.Sprintf(`%s; profile="%s"`, provMediaType, provProfile)
 		if r.Header.Get("Content-Type") != want {
 			t.Errorf("content-type = %q, want %q", r.Header.Get("Content-Type"), want)
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
-		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"status":"success"}`)
 	}))
 	defer okSrv.Close()
 	if err := newProvClient(okSrv.Client(), okSrv.URL).submit([]byte("corim")); err != nil {
 		t.Fatalf("submit should succeed: %v", err)
+	}
+
+	// Regression: a 2xx that does not say success is not taken as one.
+	for _, body := range []string{"", "not json", `{}`, `{"status":"processing"}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) }))
+		if err := newProvClient(srv.Client(), srv.URL).submit([]byte("corim")); err == nil {
+			t.Errorf("submit succeeded on 200 %q", body)
+		}
+		srv.Close()
 	}
 
 	// 500 is a failure.
@@ -134,7 +144,7 @@ func TestProvClientSubmit(t *testing.T) {
 
 // primeActivate seeds a pending enrollment bound to the given bootstrap cert, with a
 // real credential-activation challenge the test can answer.
-func primeActivate(t *testing.T, e *testEnv, enrollID, nodeID string, bootstrap tls.Certificate) []byte {
+func primeActivate(t testing.TB, e *testEnv, enrollID, nodeID string, bootstrap tls.Certificate) []byte {
 	t.Helper()
 	ek, _ := rsa.GenerateKey(rand.Reader, 2048)
 	ak, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -146,15 +156,17 @@ func primeActivate(t *testing.T, e *testEnv, enrollID, nodeID string, bootstrap 
 		t.Fatal(err)
 	}
 	leaf, _ := x509.ParseCertificate(bootstrap.Certificate[0])
-	e.c.pending.Store(enrollID, &pendingEnroll{
+	if err := e.c.pending.put(enrollID, &pendingEnroll{
 		nodeID: nodeID, platform: "opengear-cm8100/25.11.2",
 		ekPub: &ek.PublicKey, akPub: ak.Public(), challenge: ch,
-		bindFP: admission.CertSHA256(leaf), expires: time.Now().Add(time.Minute),
-	})
+		bindFP: admission.CertSHA256(leaf), log: enrolllog.New(enrolllog.RoleServer, serverAgent),
+	}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
 	return ch.Secret
 }
 
-func activate(t *testing.T, e *testEnv, boot tls.Certificate, enrollID string, secret []byte) *http.Response {
+func activate(t testing.TB, e *testEnv, boot tls.Certificate, enrollID string, secret []byte) *http.Response {
 	t.Helper()
 	body, _ := json.Marshal(wire.EnrollActivateRequest{
 		EnrollID: enrollID, RecoveredSecretB64: base64.StdEncoding.EncodeToString(secret), CSRPEM: mkCSR(t),
@@ -171,7 +183,7 @@ func TestEnrollActivate_ProvisionsThenIssues(t *testing.T) {
 	var gotCoRIM bool
 	provSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotCoRIM = true
-		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"status":"success"}`)
 	}))
 	defer provSrv.Close()
 	e.c.provision = newProvClient(provSrv.Client(), provSrv.URL)

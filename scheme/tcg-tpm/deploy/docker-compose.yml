@@ -57,6 +57,8 @@ services:
       - --onboard-file=/registry/onboard.json
       # Legacy unbound bootstrap credentials (gen-sim-pki.sh) are still accepted in
       # the lab; production sets --require-bound-bootstrap.
+      # --require-ak-public is on by default: the attestor sends its AK public
+      # area, and an enrolment without it is refused.
     volumes:
       - ./pki:/pki:ro
       - registry:/registry

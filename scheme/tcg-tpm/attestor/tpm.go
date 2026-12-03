@@ -4,10 +4,14 @@
 package main
 
 import (
+	"crypto/x509"
 	"encoding/binary"
+	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/veraison/services/scheme/tcg-tpm/credactivation"
 )
 
 // tpm2-tools' credential file ("versioned" format expected by tpm2_activatecredential
@@ -27,7 +31,9 @@ type tpmAgent interface {
 	EKCertPEM() (string, error)
 	// AK returns the attestation public key as PEM SPKI and its raw TPM name
 	// (alg||digest), which credential activation is bound to.
-	AK() (akPubPEM string, akName []byte, err error)
+	// akPublic is its TPM2B_PUBLIC, which lets the collector check that the
+	// name and the key belong to one restricted signing key.
+	AK() (akPubPEM string, akName, akPublic []byte, err error)
 	// ActivateCredential recovers the challenge secret from the make-side blobs,
 	// proving the AK resides on this TPM's EK.
 	ActivateCredential(credBlob, secretBlob []byte) (recovered []byte, err error)
@@ -77,29 +83,50 @@ func (a *execAgent) EKCertPEM() (string, error) {
 	return string(p), nil
 }
 
-func (a *execAgent) AK() (string, []byte, error) {
+// AK reads the AK's public area and name in one tpm2_readpublic call and
+// derives the PEM from that area, so all three describe the same key. The same
+// check the collector runs (credactivation.AKPublic) runs here first, so a
+// mismatched or unrestricted AK fails on the device with a clear error.
+func (a *execAgent) AK() (string, []byte, []byte, error) {
 	work, cleanup, err := tempWorkDir(a.quote.work)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	defer cleanup()
 
-	akPem := filepath.Join(work, "ak.pem")
+	akPublic := filepath.Join(work, "ak.tss")
 	akName := filepath.Join(work, "ak.name")
 	if err := runCmd(a.readpublic,
-		"-T", a.quote.tpm, "-c", a.quote.akCtx, "-f", "pem", "-o", akPem, "-n", akName,
+		"-T", a.quote.tpm, "-c", a.quote.akCtx, "-f", "tss", "-o", akPublic, "-n", akName,
 	); err != nil {
-		return "", nil, fmt.Errorf("tpm2_readpublic: %w", err)
+		return "", nil, nil, fmt.Errorf("tpm2_readpublic: %w", err)
 	}
-	pemBytes, err := os.ReadFile(akPem)
+	public, err := os.ReadFile(akPublic)
 	if err != nil {
-		return "", nil, fmt.Errorf("reading AK pem: %w", err)
+		return "", nil, nil, fmt.Errorf("reading AK public area: %w", err)
 	}
 	name, err := os.ReadFile(akName)
 	if err != nil {
-		return "", nil, fmt.Errorf("reading AK name: %w", err)
+		return "", nil, nil, fmt.Errorf("reading AK name: %w", err)
 	}
-	return string(pemBytes), name, nil
+	pemText, err := akPEM(public, name)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return pemText, name, public, nil
+}
+
+// akPEM checks the public area against the name and returns its key as PEM.
+func akPEM(public, name []byte) (string, error) {
+	key, err := credactivation.AKPublic(public, name)
+	if err != nil {
+		return "", fmt.Errorf("AK public area: %w", err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(key)
+	if err != nil {
+		return "", fmt.Errorf("encoding AK public key: %w", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})), nil
 }
 
 func (a *execAgent) ActivateCredential(credBlob, secretBlob []byte) ([]byte, error) {

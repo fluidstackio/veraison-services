@@ -6,9 +6,11 @@ package main
 import (
 	"flag"
 	"fmt"
-	"github.com/veraison/services/scheme/tcg-tpm/admission"
+	"regexp"
 	"strings"
 	"time"
+
+	"github.com/veraison/services/scheme/tcg-tpm/admission"
 )
 
 type flags struct {
@@ -40,6 +42,7 @@ type flags struct {
 	onboardDefaultTTL     time.Duration
 	onboardMaxTTL         time.Duration
 	requireBoundBootstrap bool
+	requireAKPublic       bool
 
 	veraisonURL        string
 	veraisonClientCert string
@@ -74,22 +77,29 @@ func parseFlags() *flags {
 	flag.StringVar(&f.publicURL, "public-url", "", "collector URL devices dial, rendered into onboarding bundles (required with --bootstrap-ca-key)")
 	flag.Var(&f.attestorBins, "attestor-bin", "arch=path of a cross-built fs-tpm-attestor to ship in onboarding bundles; repeatable (e.g. arm64=/opt/attestor/linux-arm64/fs-tpm-attestor)")
 	flag.StringVar(&f.packagingDir, "packaging-dir", "", "directory holding first-boot.sh and templates/fs-attestor.conf.in for onboarding bundles (required with --bootstrap-ca-key)")
-	flag.StringVar(&f.onboardFile, "onboard-file", "", "JSON file recording issued onboarding credentials and their use; omit to keep in memory only (single-use then does not survive a restart)")
+	flag.StringVar(&f.onboardFile, "onboard-file", "", "JSON file recording bootstrap credentials issued here and the use of every EK-bound one; omit to keep in memory only (single use then does not survive a restart)")
 	flag.DurationVar(&f.onboardDefaultTTL, "onboard-default-validity", 24*time.Hour, "bootstrap credential lifetime when the request names none")
 	flag.DurationVar(&f.onboardMaxTTL, "onboard-max-validity", admission.MaxBoundBootstrapValidity, "longest bootstrap credential the onboarding API will issue (hard cap 168h)")
 	flag.BoolVar(&f.requireBoundBootstrap, "require-bound-bootstrap", false, "refuse enrolment with a bootstrap credential that is not EK-bound (legacy ZTP overlays)")
+	flag.BoolVar(&f.requireAKPublic, "require-ak-public", true, "refuse enrolment from a device that does not send its AK public area (ak_public_b64), so every AK name is checked against the AK; =false only in a lab")
 	flag.StringVar(&f.veraisonURL, "veraison-url", "", "Veraison verification base URL (required)")
 	flag.StringVar(&f.veraisonClientCert, "veraison-client-cert", "", "collector's client cert to Veraison, PEM (required)")
 	flag.StringVar(&f.veraisonClientKey, "veraison-client-key", "", "collector's client key to Veraison, PEM (required)")
 	flag.StringVar(&f.veraisonCA, "veraison-ca", "", "PEM bundle to verify Veraison")
 	flag.StringVar(&f.veraisonPin, "veraison-pin", "", "hex sha-256 of Veraison's server SPKI to pin")
 	flag.StringVar(&f.provisionURL, "provision-url", "", "Veraison provisioning base URL (e.g. https://HOST:9443); enrolment provisions the AK anchor there. Omit to disable (lab: provision manually)")
-	flag.DurationVar(&f.certValidity, "cert-validity", 72*time.Hour, "per-device cert lifetime (keep short; it is renewable)")
-	flag.DurationVar(&f.enrollTTL, "enroll-ttl", 2*time.Minute, "single-use enroll_id lifetime")
-	flag.DurationVar(&f.attestTTL, "attest-ttl", 2*time.Minute, "single-use attest_id lifetime")
+	flag.DurationVar(&f.certValidity, "cert-validity", 72*time.Hour, "per-device cert lifetime (keep short; it is renewable); at most 90 days")
+	flag.DurationVar(&f.enrollTTL, "enroll-ttl", 2*time.Minute, "single-use enroll_id lifetime; at most 1h")
+	flag.DurationVar(&f.attestTTL, "attest-ttl", 2*time.Minute, "single-use attest_id lifetime; at most 1h")
 	flag.Parse()
 	return f
 }
+
+// Upper bounds on the lifetimes the flags set.
+const (
+	maxCertValidity = 90 * 24 * time.Hour
+	maxChallengeTTL = time.Hour
+)
 
 func (f *flags) validate() error {
 	switch {
@@ -101,8 +111,10 @@ func (f *flags) validate() error {
 		return fmt.Errorf("--bootstrap-ca-cert is required")
 	case f.stCACert == "":
 		return fmt.Errorf("--st-ca-cert is required")
-	case f.veraisonURL == "":
-		return fmt.Errorf("--veraison-url is required")
+	case !strings.HasPrefix(f.veraisonURL, "https://"):
+		return fmt.Errorf("--veraison-url is required and must be https://")
+	case f.provisionURL != "" && !strings.HasPrefix(f.provisionURL, "https://"):
+		return fmt.Errorf("--provision-url must be https://")
 	case f.veraisonClientCert == "" || f.veraisonClientKey == "":
 		return fmt.Errorf("--veraison-client-cert and --veraison-client-key are required")
 	case f.veraisonCA == "" && f.veraisonPin == "":
@@ -113,13 +125,22 @@ func (f *flags) validate() error {
 		return fmt.Errorf("--bootstrap-ca-key (onboarding) needs --services-listen: the API is served there")
 	case f.bootstrapCAKey != "" && (f.publicURL == "" || f.packagingDir == "" || len(f.attestorBins) == 0):
 		return fmt.Errorf("--bootstrap-ca-key (onboarding) needs --public-url, --packaging-dir and at least one --attestor-bin")
+	case f.publicURL != "" && !collectorURLRe.MatchString(f.publicURL):
+		return fmt.Errorf("--public-url must be https://host[:port][/path] using [A-Za-z0-9._~/-]")
 	case f.bootstrapCAKey != "" && (f.onboardMaxTTL > admission.MaxBoundBootstrapValidity || f.onboardMaxTTL <= 0):
 		return fmt.Errorf("--onboard-max-validity must be within (0, %s]", admission.MaxBoundBootstrapValidity)
 	case f.bootstrapCAKey != "" && (f.onboardDefaultTTL <= 0 || f.onboardDefaultTTL > f.onboardMaxTTL):
 		return fmt.Errorf("--onboard-default-validity must be within (0, --onboard-max-validity]")
+	case f.certValidity <= 0 || f.certValidity > maxCertValidity:
+		return fmt.Errorf("--cert-validity must be within (0, %s]", maxCertValidity)
+	case f.enrollTTL <= 0 || f.enrollTTL > maxChallengeTTL || f.attestTTL <= 0 || f.attestTTL > maxChallengeTTL:
+		return fmt.Errorf("--enroll-ttl and --attest-ttl must be within (0, %s]", maxChallengeTTL)
 	}
 	return nil
 }
+
+// archRe is a GOARCH-shaped name: it is put in URLs and logs unescaped.
+var archRe = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
 
 // archFlags collects repeated --attestor-bin arch=path pairs.
 type archFlags map[string]string
@@ -134,8 +155,8 @@ func (a *archFlags) String() string {
 
 func (a *archFlags) Set(v string) error {
 	arch, path, ok := strings.Cut(v, "=")
-	if !ok || arch == "" || path == "" {
-		return fmt.Errorf("--attestor-bin wants arch=path, got %q", v)
+	if !ok || !archRe.MatchString(arch) || path == "" {
+		return fmt.Errorf("--attestor-bin wants arch=path with arch of [a-z0-9_], got %q", v)
 	}
 	if *a == nil {
 		*a = archFlags{}

@@ -80,7 +80,8 @@ in the CSR). The private key never leaves the device.
 
 ## 3. Transport
 
-HTTP/1.1 over TLS 1.3, device = HTTP client (dials the collector). Bodies:
+HTTP/1.1 over TLS 1.3 (the collector accepts nothing older, and speaks only
+TLS 1.3 to Veraison), device = HTTP client (dials the collector). Bodies:
 - control messages: JSON
 - certificates/CSRs: PEM
 - evidence bundle: CBOR (`application/vnd.fluidstack.tcg-tpm-evidence+cbor`)
@@ -107,10 +108,12 @@ which CA signed the presented leaf:
    │                                          │    bootstrap CA; read node-id    │
    │                                          │    SAN (fail → detection, 403)   │
    │ 1. POST /v1/enroll/ek                     │                                 │
-   │    {ek_cert, ak_pub, ak_name}            │                                 │
+   │    {ek_cert, ak_pub, ak_name, ak_public} │                                 │
    │─────────────────────────────────────────▶ 2. chain ek_cert → ST CA        │
    │                                          │    (fail → detection, 403)      │
    │                                          │    EK ∉ ODM inventory → reject   │
+   │                                          │    ak_name ≠ name(ak_public) or  │
+   │                                          │    ak_public ∌ ak_pub → reject   │
    │                                          │ 3. makecredential(ek_pub,ak_name)│
    │   {enroll_id, cred_blob, secret_blob}    │    → challenge bound to AK+EK    │
    │◀─────────────────────────────────────────│                                 │
@@ -121,9 +124,9 @@ which CA signed the presented leaf:
    │    {enroll_id, recovered_secret, csr}     │                                 │
    │─────────────────────────────────────────▶ 6. recovered_secret == secret ?  │
    │                                          │    (fail → detection, 403)      │
-   │                                          │    node-id(bootstrap) == node    │
-   │                                          │    bound to EK? (foundry truth;  │
-   │                                          │    mismatch → detection, 403)    │
+   │                                          │    bound bootstrap credential   │
+   │                                          │    unspent? claim it (reuse →   │
+   │                                          │    detection, 403)              │
    │                                          │ 7. provision CoRIM: AK anchor ──▶ submit
    │                                          │    (refvals already present)     │ 200
    │                                          │ 8. sign CSR → client cert        │
@@ -203,8 +206,11 @@ Notes:
 ## 6. Endpoints
 
 Enrollment (mTLS, **bootstrap** client cert; server SPKI pinned by device):
-- `POST /v1/enroll/ek` → body `{ek_cert_pem, ak_pub_pem, ak_name_b64}`;
-  resp `{enroll_id, cred_blob_b64, secret_blob_b64}` or `403 {detection}`.
+- `POST /v1/enroll/ek` → body `{ek_cert_pem, ak_pub_pem, ak_name_b64,
+  ak_public_b64?, platform?}`; resp `{enroll_id, cred_blob_b64, secret_blob_b64}`
+  or `403 {detection}`. `ak_public_b64` is the AK's TPM2B_PUBLIC (or
+  TPMT_PUBLIC); the collector requires it unless started with
+  `--require-ak-public=false` (lab only).
 - `POST /v1/enroll/activate` → body `{enroll_id, recovered_secret_b64, csr_pem}`;
   resp `{client_cert_pem}` or `403 {detection}`.
 
@@ -354,8 +360,8 @@ ZTP one in three ways, each enforced by the collector on `/v1/enroll/`:
 | Property | Enforcement |
 |---|---|
 | **EK-bound** -- carries `urn:fluidstack:tpm:ek-sha256:<hash>` | `enroll/ek` compares the SAN with the EK the device offers; any other EK is refused with `bootstrap-ek-mismatch`. The hash comes from the ODM/foundry inventory or from `fs-tpm-attestor provision` on the box; with `--ek-allowlist` loaded, issuing for an EK outside the inventory is refused. |
-| **Short-lived** -- at most 7 days (`admission.MaxBoundBootstrapValidity`) | minted with that cap; the chain check refuses it after `notAfter`. |
-| **Single-use** -- enrols one device | consumed (by certificate fingerprint, persisted in `--onboard-file`) the moment `enroll/activate` pins the device; presented again it is refused with `bootstrap-credential-reused`. Re-checked at activate, so two racing enrolments cannot both succeed. Issuing a second credential for the same node supersedes the first; an operator can revoke one outright. |
+| **Short-lived** -- at most 7 days (`admission.MaxBoundBootstrapValidity`) | minted with that cap; `enroll/ek` refuses a bound credential minted elsewhere with a longer life (`bootstrap-cert-invalid`); the chain check refuses it after `notAfter`. |
+| **Single-use** -- enrols one device | consumed (by certificate fingerprint, persisted in `--onboard-file`, whether or not this collector issued it) just before `enroll/activate` pins the device; presented again it is refused with `bootstrap-credential-reused`. `enroll/activate` holds the credential for the length of the request, so two racing enrolments cannot both succeed. Issuing a second credential for the same node supersedes the first; an operator can revoke one outright. |
 
 Stolen from a bundle, the credential is therefore worth one enrolment of one
 specific TPM within one week -- and only until that TPM enrols. It still
@@ -369,7 +375,8 @@ ZTP overlays) keep working unless the collector runs with
 ### Detections added
 
 `bootstrap-ek-mismatch` (critical), `bootstrap-credential-reused` (high),
-`bootstrap-unbound` (medium), all in the enrol phase; the dashboard's severity
+`bootstrap-unbound` (medium) and `ak-not-bound` (critical), all in the enrol
+phase; the dashboard's severity
 table and `fs-dash-export` carry the same mapping. Issuance itself is recorded
 as the event `enroll.onboard` / `issued` for the node.
 

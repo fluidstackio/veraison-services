@@ -269,18 +269,19 @@ func enrollFlow(ag tpmAgent, httpc *http.Client, base, platform string, lg *enro
 	}
 	lg.OK("read-ek-cert", "EK certificate read from the TPM")
 
-	akPubPEM, akName, err := ag.AK()
+	akPubPEM, akName, akPublic, err := ag.AK()
 	if err != nil {
 		return nil, nil, nil, lg.Fail("read-ak", err)
 	}
-	lg.OK("read-ak", "AK public key and name read from the TPM")
+	lg.OK("read-ak", "AK public area, key and name read from the TPM")
 
 	var ekResp wire.EnrollEKResponse
 	if err := postJSON(httpc, base+wire.PathEnrollEK, wire.EnrollEKRequest{
-		EKCertPEM: ekPEM,
-		AKPubPEM:  akPubPEM,
-		AKNameB64: base64.StdEncoding.EncodeToString(akName),
-		Platform:  platform,
+		EKCertPEM:   ekPEM,
+		AKPubPEM:    akPubPEM,
+		AKNameB64:   base64.StdEncoding.EncodeToString(akName),
+		AKPublicB64: base64.StdEncoding.EncodeToString(akPublic),
+		Platform:    platform,
 	}, &ekResp); err != nil {
 		return nil, nil, nil, lg.Fail("enroll/ek", fmt.Errorf("enroll/ek: %w", err))
 	}

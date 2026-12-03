@@ -74,6 +74,10 @@ const (
 	// DetectNodeIDClaimMismatch: the node-id asserted by the bootstrap credential
 	// does not match the node the EK is being bound to.
 	DetectNodeIDClaimMismatch DetectionKind = "node-id-claim-mismatch"
+	// DetectAKNotBound: the AK the device offered is not the object its AK name
+	// names, or is not a restricted TPM-resident signing key, so credential
+	// activation would not prove the offered key lives on the TPM.
+	DetectAKNotBound DetectionKind = "ak-not-bound"
 	// DetectBootstrapEKMismatch: the bootstrap credential is bound to one TPM's
 	// EK and the device offered a different one -- the credential was moved to
 	// another box, or the box is not the one it was issued for.
@@ -160,7 +164,7 @@ func (v *Verifier) VerifyClient(leaf *x509.Certificate) error {
 			CertSHA256(leaf), pin.ClientCertSHA256)
 	}
 
-	if !strings.EqualFold(ekFromCert, pin.EKSHA256) {
+	if !IsSHA256Hex(pin.EKSHA256) || !strings.EqualFold(ekFromCert, pin.EKSHA256) {
 		return v.fire(DetectEKMismatch, nodeID,
 			"client cert is bound to EK %s but device is enrolled with EK %s",
 			ekFromCert, pin.EKSHA256)
@@ -182,10 +186,11 @@ func (v *Verifier) VerifyConnection(cs tls.ConnectionState) error {
 // ServerTLSConfig builds an mTLS server config that requires a client cert
 // chaining to clientCA and then applies the pin/EK checks. The device needs no
 // trust beyond its own credential and the server's identity, exactly because
-// everything else is endorsed by the TPM.
+// everything else is endorsed by the TPM. TLS 1.3 only: the device clients
+// speak nothing older, so an older handshake is not one of them.
 func (v *Verifier) ServerTLSConfig(serverCert tls.Certificate, clientCA *x509.CertPool) *tls.Config {
 	return &tls.Config{
-		MinVersion:       tls.VersionTLS12,
+		MinVersion:       tls.VersionTLS13,
 		Certificates:     []tls.Certificate{serverCert},
 		ClientAuth:       tls.RequireAndVerifyClientCert,
 		ClientCAs:        clientCA,
@@ -198,10 +203,10 @@ func (v *Verifier) ServerTLSConfig(serverCert tls.Certificate, clientCA *x509.Ce
 // deferred to per-route middleware. The enrollment endpoints need this: a device
 // presents a bootstrap or IDevID credential that is not yet in the pin registry,
 // so the pinning Verifier cannot gate the handshake. Attestation endpoints use
-// ServerTLSConfig, which pins.
+// ServerTLSConfig, which pins. TLS 1.3 only, as ServerTLSConfig.
 func ServerTLSConfigMultiCA(serverCert tls.Certificate, clientCAs *x509.CertPool) *tls.Config {
 	return &tls.Config{
-		MinVersion:   tls.VersionTLS12,
+		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{serverCert},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		ClientCAs:    clientCAs,

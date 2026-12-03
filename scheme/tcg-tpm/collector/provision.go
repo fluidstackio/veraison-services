@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -128,9 +127,9 @@ func newProvClient(httpc *http.Client, base string) *provClient {
 	return &provClient{http: httpc, url: strings.TrimRight(base, "/")}
 }
 
-// submit POSTs an unsigned CoRIM and reports whether provisioning succeeded. It
-// treats a non-2xx response, or a 2xx result whose status is not success, as a
-// failure, so enrollment can fail closed when the anchor did not land.
+// submit POSTs an unsigned CoRIM and reports whether provisioning succeeded.
+// Only a 2xx whose JSON body says status success (or complete) counts, so
+// enrollment fails closed when the anchor did not land or the answer is unclear.
 func (p *provClient) submit(corimCBOR []byte) error {
 	req, err := http.NewRequest(http.MethodPost, p.url+provSubmitPath, bytes.NewReader(corimCBOR))
 	if err != nil {
@@ -142,17 +141,22 @@ func (p *provClient) submit(corimCBOR []byte) error {
 		return fmt.Errorf("submitting CoRIM: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readResponse(resp)
+	if err != nil {
+		return fmt.Errorf("provisioning: %w", err)
+	}
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("provisioning rejected: %s: %s", resp.Status, strings.TrimSpace(string(body)))
+		return fmt.Errorf("provisioning rejected: %s: %s", resp.Status, excerpt(body))
 	}
 	var r struct {
 		Status        string `json:"status"`
 		FailureReason string `json:"failure-reason"`
 	}
-	if json.Unmarshal(body, &r) == nil && r.Status != "" &&
-		!strings.EqualFold(r.Status, "success") && !strings.EqualFold(r.Status, "complete") {
-		return fmt.Errorf("provisioning status %q: %s", r.Status, r.FailureReason)
+	if err := json.Unmarshal(body, &r); err != nil {
+		return fmt.Errorf("provisioning answered %s without a readable status: %s", resp.Status, excerpt(body))
+	}
+	if !strings.EqualFold(r.Status, "success") && !strings.EqualFold(r.Status, "complete") {
+		return fmt.Errorf("provisioning status %q: %q", r.Status, r.FailureReason)
 	}
 	return nil
 }

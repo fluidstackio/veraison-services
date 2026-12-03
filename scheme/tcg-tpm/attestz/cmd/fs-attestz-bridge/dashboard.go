@@ -37,7 +37,7 @@ func newDashboardClient(base, tokenFile, caPath, site string) (*dashboardClient,
 	if err != nil {
 		return nil, fmt.Errorf("reading token file: %w", err)
 	}
-	tc := &tls.Config{MinVersion: tls.VersionTLS12}
+	tc := &tls.Config{MinVersion: tls.VersionTLS13}
 	if caPath != "" {
 		pemBytes, err := os.ReadFile(caPath)
 		if err != nil {

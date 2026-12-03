@@ -15,22 +15,50 @@ One HTTPS listener, two client-cert tiers authorized per route (see
 [../admission](../admission)):
 
 **Enrollment** (`/v1/enroll/*`, bootstrap / IDevID client cert):
-1. `POST /v1/enroll/ek` — chain the device's EK cert to the ST TPM CA, optionally
-   check the EK against the endorsement inventory, and return a
-   [credential-activation](../credactivation) challenge.
+1. `POST /v1/enroll/ek` — chain the device's EK cert to the ST TPM CA, check an
+   EK-bound bootstrap credential names this EK and is unspent, optionally check
+   the EK against the endorsement inventory, check the AK name against the AK's
+   TPM public area, and return a [credential-activation](../credactivation)
+   challenge.
 2. `POST /v1/enroll/activate` — verify the recovered secret (the AK is live on that
-   EK), sign the device's CSR into a per-device EK-bound cert, and pin it.
+   EK), sign the device's CSR into a per-device EK-bound cert, spend a bound
+   bootstrap credential, and pin the device.
+3. `POST /v1/enroll/log` — store the device's signed enrollment transcript, if
+   it is signed by the credential just pinned for that node.
 
 **Attestation** (`/v1/attest/*`, per-device client cert, pinned):
-3. `GET /v1/attest/challenge` — open a Veraison session, return its nonce.
-4. `POST /v1/attest/evidence` — bind the bundle to the channel, relay the quote,
+4. `GET /v1/attest/challenge` — open a Veraison session, return its nonce.
+5. `POST /v1/attest/evidence` — bind the bundle to the channel, relay the quote,
    return the EAR.
-5. `POST /v1/attest/renew` — re-sign a fresh per-device cert from a new CSR; no
+6. `POST /v1/attest/renew` — re-sign a fresh per-device cert from a new CSR; no
    credential activation, because the live mTLS channel already proves the device
    holds its key.
+7. `GET /v1/attest/binary?arch=` — the attestor build offered at activate/renew.
 
-`enroll_id` / `attest_id` are single-use, short-lived, and bound to the connection
-they were issued on. Every failure is fail-closed and emits a detection.
+`enroll_id` / `attest_id` are single-use, short-lived (`--enroll-ttl`,
+`--attest-ttl`, at most 1h), and bound to the client certificate they were
+issued to; at most 10,000 of each are open at once. Every failure is fail-closed
+and security failures emit a detection.
+
+### Binding the AK
+
+Credential activation proves the TPM holds an object with the AK *name* the
+device sent. When the device also sends the AK's TPM public area
+(`ak_public_b64`), the collector checks that the name is that area's name, that
+the area holds the offered `ak_pub_pem`, and that the key is a restricted,
+TPM-resident signing key; a mismatch is an `ak-not-bound` detection. Without
+the public area the name is not tied to the offered key, so the collector
+refuses such an enrolment (`ak-not-bound`). `--require-ak-public=false` accepts
+it, for a lab running an older attestor; the collector logs a warning when it is
+off.
+
+### Bootstrap credentials
+
+A bootstrap credential that carries an `ek-sha256` SAN is EK-bound: it enrols
+only the TPM it names and only once.
+Use is recorded in `--onboard-file` whoever minted the credential; without the
+file, single use does not survive a restart. A bound credential valid for more
+than seven days is refused. `--require-bound-bootstrap` refuses unbound ones.
 
 ## Run
 
@@ -53,8 +81,17 @@ fs-tpm-collector \
 
 Without `--ek-allowlist`, EK endorsement checking is **disabled** (lab only) and the
 collector logs a warning: a genuine ST TPM enrolls without the supply-chain check.
+The allowlist holds one 64-hex SHA-256 per line; a malformed line stops startup.
 `--veraison-pin` (SPKI SHA-256) is the "no other trust" path to Veraison;
-`--veraison-ca` verifies by CA bundle instead.
+`--veraison-ca` verifies by CA bundle instead; with both, the server must pass
+both. Session URLs Veraison returns must stay on the `--veraison-url` host, and
+redirects are not followed.
+
+The bootstrap CA must not contain the enrollment CA (startup refuses it): the
+tiers are told apart by CA alone. Every listener, and the client the collector
+dials Veraison and provisioning with, is TLS 1.3 only. Each listener bounds header, body and response
+times (10s / 1m / 5m), request bodies are capped at 1 MiB, and JSON bodies must
+be one object with no unknown fields.
 
 ## Provisioning at enrolment
 
@@ -67,6 +104,19 @@ and no pin, and a device that reports no platform is rejected because the anchor
 cannot be keyed. Golden PCR reference values stay a separate per-firmware step
 ([`../provisioning`](../provisioning)). Omit `--provision-url` to disable it (lab:
 provision anchors manually); the collector logs a warning.
+
+## Onboarding
+
+With `--bootstrap-ca-key`, the services listener also serves `POST /v1/onboard`,
+`GET /v1/onboard` and `DELETE /v1/onboard/{fingerprint}`: an operator asks for a
+bring-up bundle (attestor, `first-boot.sh`, rendered config and an EK-bound
+bootstrap credential) for one node and EK, lists issued credentials, or revokes
+one. Issuing for a node supersedes its previous credential. The node id,
+platform and collector URL are rendered into a shell-sourced config, so they are
+restricted to characters that are inert there. Needs `--public-url`,
+`--packaging-dir` and at least one `--attestor-bin arch=path`; validity
+defaults to `--onboard-default-validity` and is capped by
+`--onboard-max-validity` (at most 168h).
 
 ## Dashboard feed
 

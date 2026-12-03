@@ -14,7 +14,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,23 +26,23 @@ import (
 // withOnboarding enables the onboarding API on a device-side test env and
 // starts a services listener for it. The packaging dir is the real one from
 // the repo, so the bundle a test receives is what a device would.
-func withOnboarding(t *testing.T, e *testEnv) (*httptest.Server, *http.Client, *onboardStore) {
+func withOnboarding(t testing.TB, e *testEnv) (*httptest.Server, *http.Client, *onboardStore) {
 	t.Helper()
 	servicesCA, servicesKey := mkCA(t, "services")
 	pool := x509.NewCertPool()
 	pool.AddCert(servicesCA)
 	e.c.servicesPool = pool
 
-	bin := filepath.Join(t.TempDir(), "fs-tpm-attestor")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho attestor\n"), 0o755); err != nil {
+	withAttestorBuild(t, e, []byte("#!/bin/sh\necho attestor\n"))
+	store, err := newOnboardStore(filepath.Join(t.TempDir(), "onboard.json"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	store, _ := newOnboardStore(filepath.Join(t.TempDir(), "onboard.json"))
+	e.c.creds = store
 	serverLeaf, _ := x509.ParseCertificate(e.srv.TLS.Certificates[0].Certificate[0])
 	e.c.onboard = &onboardConfig{
-		caCert: e.bootstrapCA, caKey: e.bootstrapKey, store: store,
+		caCert: e.bootstrapCA, caKey: e.bootstrapKey,
 		publicURL: "https://collector.example:9443", serverPin: admission.SPKISHA256(serverLeaf),
-		attestorBins: map[string]string{"arm64": bin},
 		packagingDir: "../packaging", defaultTTL: 24 * time.Hour, maxTTL: admission.MaxBoundBootstrapValidity,
 	}
 
@@ -55,7 +54,7 @@ func withOnboarding(t *testing.T, e *testEnv) (*httptest.Server, *http.Client, *
 	return ssrv, e.client(svc), store
 }
 
-func postOnboard(t *testing.T, client *http.Client, url string, req onboardRequest) *http.Response {
+func postOnboard(t testing.TB, client *http.Client, url string, req onboardRequest) *http.Response {
 	t.Helper()
 	body, _ := json.Marshal(req)
 	resp, err := client.Post(url+"/v1/onboard", "application/json", bytes.NewReader(body))
@@ -66,7 +65,7 @@ func postOnboard(t *testing.T, client *http.Client, url string, req onboardReque
 }
 
 // ekOf returns the sha-256 of the EK public key inside an EK cert PEM.
-func ekOf(t *testing.T, ekPEM string) string {
+func ekOf(t testing.TB, ekPEM string) string {
 	t.Helper()
 	cert, err := parseCertPEM(ekPEM)
 	if err != nil {
@@ -79,7 +78,7 @@ func ekOf(t *testing.T, ekPEM string) string {
 	return sha
 }
 
-func readBundle(t *testing.T, tgz []byte) map[string]struct {
+func readBundle(t testing.TB, tgz []byte) map[string]struct {
 	mode int64
 	data []byte
 } {
@@ -236,10 +235,10 @@ func TestOnboard_Validation(t *testing.T) {
 }
 
 // enrollEK posts enroll/ek with the given bootstrap cert and EK cert PEM.
-func enrollEK(t *testing.T, e *testEnv, boot tls.Certificate, ekPEM string) (*http.Response, string, string) {
+func enrollEK(t testing.TB, e *testEnv, boot tls.Certificate, ekPEM string) (*http.Response, string, string) {
 	t.Helper()
-	akPEM, akName := mkAK(t)
-	body, _ := json.Marshal(wire.EnrollEKRequest{EKCertPEM: ekPEM, AKPubPEM: akPEM, AKNameB64: akName})
+	akPEM, akName, akPublic := mkAKReq(t)
+	body, _ := json.Marshal(wire.EnrollEKRequest{EKCertPEM: ekPEM, AKPubPEM: akPEM, AKNameB64: akName, AKPublicB64: akPublic})
 	resp, err := e.client(boot).Post(e.srv.URL+wire.PathEnrollEK, "application/json", bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -247,7 +246,7 @@ func enrollEK(t *testing.T, e *testEnv, boot tls.Certificate, ekPEM string) (*ht
 	return resp, akPEM, akName
 }
 
-func detectionOf(t *testing.T, resp *http.Response) string {
+func detectionOf(t testing.TB, resp *http.Response) string {
 	t.Helper()
 	var body struct {
 		Detection *wire.Detection `json:"detection"`
@@ -312,8 +311,8 @@ func TestEnroll_BoundBootstrapIsSingleUse(t *testing.T) {
 		t.Fatalf("enroll/ek: %s %s", r1.Status, detectionOf(t, r1))
 	}
 	ch := decode[wire.EnrollEKResponse](t, r1)
-	v, _ := e.c.pending.Load(ch.EnrollID)
-	secret := v.(*pendingEnroll).challenge.Secret
+	pe, _ := e.c.pending.load(ch.EnrollID)
+	secret := pe.challenge.Secret
 	actBody, _ := json.Marshal(wire.EnrollActivateRequest{
 		EnrollID: ch.EnrollID, RecoveredSecretB64: base64.StdEncoding.EncodeToString(secret), CSRPEM: mkCSR(t),
 	})

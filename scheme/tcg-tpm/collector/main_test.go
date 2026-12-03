@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,7 +21,8 @@ func TestFlagsValidate(t *testing.T) {
 		enrollmentCACert: "ec", enrollmentCAKey: "ek",
 		bootstrapCACert: "bc", stCACert: "st",
 		veraisonURL: "https://v:8443", veraisonClientCert: "c", veraisonClientKey: "k",
-		veraisonPin: "ab",
+		veraisonPin:  "ab",
+		certValidity: 72 * time.Hour, enrollTTL: 2 * time.Minute, attestTTL: 2 * time.Minute,
 	}
 	require.NoError(t, ok.validate())
 
@@ -32,6 +34,13 @@ func TestFlagsValidate(t *testing.T) {
 		"no veraison url":   func(f *flags) { f.veraisonURL = "" },
 		"no veraison cred":  func(f *flags) { f.veraisonClientCert = "" },
 		"no veraison trust": func(f *flags) { f.veraisonPin = "" },
+		"http veraison":     func(f *flags) { f.veraisonURL = "http://v:8443" },
+		"http provisioning": func(f *flags) { f.provisionURL = "http://v:9443" },
+		"zero validity":     func(f *flags) { f.certValidity = 0 },
+		"long validity":     func(f *flags) { f.certValidity = 91 * 24 * time.Hour },
+		"zero enroll ttl":   func(f *flags) { f.enrollTTL = 0 },
+		"long attest ttl":   func(f *flags) { f.attestTTL = 2 * time.Hour },
+		"shell in url":      func(f *flags) { f.publicURL = `https://x/$(reboot)` },
 	} {
 		bad := *ok
 		mutate(&bad)

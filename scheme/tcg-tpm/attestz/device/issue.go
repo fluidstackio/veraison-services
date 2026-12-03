@@ -72,7 +72,7 @@ func RequestCerts(ctx context.Context, issueURL, caPEM string, req IssueRequest,
 	}
 	httpc := &http.Client{
 		Timeout:   60 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}},
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool}},
 	}
 	var err error
 	if req.IAKPubPEM, err = PublicKeyPEM(iakPub); err != nil {

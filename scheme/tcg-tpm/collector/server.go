@@ -16,6 +16,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"sync"
 	"time"
 
@@ -57,13 +58,19 @@ type collector struct {
 	// own, and the client's uploaded one). Empty disables transcript logging.
 	logDir string
 
+	// creds tracks the use of EK-bound bootstrap credentials, so each enrols one
+	// device. Always set, whether or not this collector issues them.
+	creds *onboardStore
 	// onboard issues EK-bound single-use bootstrap credentials (nil: disabled).
 	onboard *onboardConfig
-	// attestors are the attestor builds this collector ships, by architecture
-	// (hashed at startup). Offered at activate/renew, served on PathAttestBinary.
+	// attestors are the attestor builds this collector ships, by architecture.
+	// Offered at activate/renew, served on PathAttestBinary and put in bundles.
 	attestors map[string]attestorBuild
 	// requireBoundBootstrap refuses legacy (unbound) bootstrap credentials.
 	requireBoundBootstrap bool
+	// requireAKPublic refuses an enrolment whose AK name is not checked against
+	// the AK's TPM public area (devices that do not send ak_public_b64).
+	requireAKPublic bool
 
 	// anchorReplace keys a node's AK anchor deterministically so a re-enrollment
 	// replaces the prior anchor rather than adding one. Requires a Veraison store
@@ -76,8 +83,8 @@ type collector struct {
 	endorsements *endorsementStore
 	servicesPool *x509.CertPool
 
-	pending sync.Map // enroll_id -> *pendingEnroll
-	attests sync.Map // attest_id -> *pendingAttest
+	pending ttlMap[*pendingEnroll] // enroll_id -> challenge
+	attests ttlMap[*pendingAttest] // attest_id -> verifier session
 }
 
 // pendingEnroll is a credential-activation challenge awaiting the device's reply,
@@ -88,21 +95,26 @@ type pendingEnroll struct {
 	ekPub     crypto.PublicKey
 	akPub     crypto.PublicKey
 	challenge *credactivation.Challenge
-	bindFP    string // sha-256 of the enroll-channel client cert
-	expires   time.Time
+	bindFP    string         // sha-256 of the enroll-channel client cert
 	log       *enrolllog.Log // the server-side transcript spanning ek -> activate
+}
+
+// pendingAttest is an open verifier session awaiting the device's evidence.
+type pendingAttest struct {
+	sessionURL string
+	bindFP     string // sha-256 of the client cert the challenge was issued to
 }
 
 // serverAgent labels the collector in the transcripts it signs.
 const serverAgent = "fs-tpm-collector/0.1.0"
 
-// pendingAttest is an open verifier session awaiting the device's evidence.
-type pendingAttest struct {
-	sessionURL string
-	nodeID     string
-	bindFP     string
-	expires    time.Time
-}
+// maxBody caps every JSON request body and the evidence bundle.
+const maxBody = 1 << 20
+
+// platformRe bounds the device-reported platform class. It is logged, pinned,
+// keyed into the AK anchor and rendered into a shell-sourced config, so it is
+// restricted to characters that are inert in all of those.
+var platformRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$`)
 
 func (c *collector) handler() http.Handler {
 	mux := http.NewServeMux()
@@ -159,34 +171,49 @@ func (c *collector) attestOnly(h authedHandler) http.HandlerFunc {
 	}
 }
 
+// failer returns the error path shared by the enrollment steps: record the
+// failed step, seal the transcript, and answer with err (a Detection or not).
+func (c *collector) failer(w http.ResponseWriter, lg *enrolllog.Log, nodeID *string) func(step string, code int, err error) {
+	return func(step string, code int, err error) {
+		lg.Fail(step, err)
+		c.finishServerLog(lg, enrolllog.OutcomeFailed, *nodeID)
+		writeDetectionErr(w, code, err)
+	}
+}
+
 // handleEnrollEK: validate the EK, build a credential-activation challenge.
 func (c *collector) handleEnrollEK(w http.ResponseWriter, r *http.Request, leaf *x509.Certificate) {
 	lg := enrolllog.New(enrolllog.RoleServer, serverAgent)
+	var nodeID string
+	fail := c.failer(w, lg, &nodeID)
 
 	nodeID, err := admission.NodeIDFromCert(leaf)
+	if err == nil && !nodeIDRe.MatchString(nodeID) {
+		err = fmt.Errorf("node-id %q is not a valid node id", nodeID)
+		nodeID = ""
+	}
 	if err != nil {
-		lg.Fail("authorize-bootstrap", err)
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
-		writeDetectionErr(w, http.StatusForbidden,
-			c.verifier.Reject(admission.DetectBootstrapCertInvalid, "", "bootstrap cert has no node-id: %v", err))
+		fail("authorize-bootstrap", http.StatusForbidden,
+			c.verifier.Reject(admission.DetectBootstrapCertInvalid, "", "bootstrap cert: %v", err))
 		return
 	}
 	lg.Identify(nodeID, "", "")
 	lg.OK("authorize-bootstrap", "bootstrap client cert accepted on the enroll route")
 
 	var req wire.EnrollEKRequest
-	if err := readJSON(r, &req); err != nil {
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, lg.Fail("read-request", err).Error())
-		writeErr(w, http.StatusBadRequest, nil, err.Error())
+	if err := readJSON(w, r, &req); err != nil {
+		fail("read-request", http.StatusBadRequest, err)
+		return
+	}
+	if req.Platform != "" && !platformRe.MatchString(req.Platform) {
+		fail("read-request", http.StatusBadRequest, fmt.Errorf("platform must be 1-128 of [A-Za-z0-9._:/+-], starting alphanumeric"))
 		return
 	}
 	lg.Identify("", req.Platform, "")
 
 	ekCert, err := parseCertPEM(req.EKCertPEM)
 	if err != nil {
-		lg.Fail("parse-ek-cert", err)
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
-		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("ek_cert_pem: %v", err))
+		fail("parse-ek-cert", http.StatusBadRequest, fmt.Errorf("ek_cert_pem: %w", err))
 		return
 	}
 	// TPM EK certs carry a critical SAN (directoryName of TPM device attributes)
@@ -196,94 +223,70 @@ func (c *collector) handleEnrollEK(w http.ResponseWriter, r *http.Request, leaf 
 		Roots:     c.stCAPool,
 		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
 	}); err != nil {
-		lg.Fail("verify-ek-chain", err)
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
-		writeDetectionErr(w, http.StatusForbidden,
+		fail("verify-ek-chain", http.StatusForbidden,
 			c.verifier.Reject(admission.DetectEKChainInvalid, nodeID, "EK cert does not chain to the ST TPM CA: %v", err))
 		return
 	}
 	lg.OK("verify-ek-chain", "EK cert chains to the ST TPM CA")
-	ekPub := ekCert.PublicKey
+	ekSHA, err := admission.EKSHA256(ekCert.PublicKey)
+	if err != nil {
+		fail("parse-ek-cert", http.StatusBadRequest, fmt.Errorf("EK public key: %w", err))
+		return
+	}
 
 	// An EK-bound bootstrap credential must name this very EK, and must not
 	// have been spent or revoked. Checked before endorsement so a moved
 	// credential is reported as what it is, not as an inventory miss.
-	offeredEK, err := admission.EKSHA256(ekPub)
-	if err != nil {
-		lg.Fail("check-bootstrap-binding", err)
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
-		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("EK public key: %v", err))
-		return
-	}
-	if err := c.checkBootstrapBinding(leaf, nodeID, offeredEK); err != nil {
-		lg.Fail("check-bootstrap-binding", err)
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
-		writeDetectionErr(w, http.StatusForbidden, err)
+	if err := c.checkBootstrapBinding(leaf, nodeID, ekSHA); err != nil {
+		fail("check-bootstrap-binding", http.StatusForbidden, err)
 		return
 	}
 	lg.OK("check-bootstrap-binding", "bootstrap credential is unbound or bound to the offered EK and unspent")
 
-	if c.ekAllowlist != nil {
-		ekSHA, err := admission.EKSHA256(ekPub)
-		if err != nil {
-			lg.Fail("check-ek-endorsement", err)
-			c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
-			writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("EK public key: %v", err))
-			return
-		}
-		if !c.ekAllowlist[ekSHA] {
-			lg.Fail("check-ek-endorsement", fmt.Errorf("EK %s not in inventory", ekSHA))
-			c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
-			writeDetectionErr(w, http.StatusForbidden,
-				c.verifier.Reject(admission.DetectEKNotEndorsed, nodeID,
-					"EK %s is not in the expected inventory for this device", ekSHA))
-			return
-		}
-		lg.OK("check-ek-endorsement", "EK is in the endorsed inventory")
-	} else {
+	switch {
+	case c.ekAllowlist == nil:
 		lg.OK("check-ek-endorsement", "skipped (endorsement checking disabled)")
-	}
-
-	akPub, err := parsePubPEM(req.AKPubPEM)
-	if err != nil {
-		lg.Fail("parse-ak", err)
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
-		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("ak_pub_pem: %v", err))
-		return
-	}
-	akName, err := base64.StdEncoding.DecodeString(req.AKNameB64)
-	if err != nil {
-		lg.Fail("parse-ak", err)
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
-		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("ak_name_b64: %v", err))
+	case c.ekAllowlist[ekSHA]:
+		lg.OK("check-ek-endorsement", "EK is in the endorsed inventory")
+	default:
+		fail("check-ek-endorsement", http.StatusForbidden,
+			c.verifier.Reject(admission.DetectEKNotEndorsed, nodeID,
+				"EK %s is not in the expected inventory for this device", ekSHA))
 		return
 	}
 
-	ch, err := credactivation.Make(ekPub, akName, 0)
+	akPub, akName, note, err := c.offeredAK(req, nodeID)
 	if err != nil {
-		lg.Fail("build-credential-challenge", err)
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, "")
-		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("credential activation: %v", err))
+		fail("verify-ak", statusFor(err, http.StatusBadRequest), err)
 		return
 	}
+	lg.OK("verify-ak", note)
 
+	ch, err := credactivation.Make(ekCert.PublicKey, akName, 0)
+	if err != nil {
+		fail("build-credential-challenge", http.StatusBadRequest, fmt.Errorf("credential activation: %w", err))
+		return
+	}
 	id, err := randomID()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, nil, err.Error())
+		fail("build-credential-challenge", http.StatusInternalServerError, err)
 		return
 	}
 	lg.Identify("", "", id)
-	lg.OK("build-credential-challenge", "issued credential-activation challenge")
-	c.pending.Store(id, &pendingEnroll{
+	err = c.pending.put(id, &pendingEnroll{
 		nodeID:    nodeID,
 		platform:  req.Platform,
-		ekPub:     ekPub,
+		ekPub:     ekCert.PublicKey,
 		akPub:     akPub,
 		challenge: ch,
 		bindFP:    admission.CertSHA256(leaf),
-		expires:   time.Now().Add(c.enrollTTL),
 		log:       lg,
-	})
+	}, c.enrollTTL)
+	if err != nil {
+		fail("build-credential-challenge", http.StatusServiceUnavailable, err)
+		return
+	}
+	lg.OK("build-credential-challenge", "issued credential-activation challenge")
 
 	writeJSON(w, http.StatusOK, wire.EnrollEKResponse{
 		EnrollID:      id,
@@ -292,84 +295,98 @@ func (c *collector) handleEnrollEK(w http.ResponseWriter, r *http.Request, leaf 
 	})
 }
 
+// offeredAK parses the AK the device offers and the TPM name credential
+// activation is bound to. When the device sends the AK's public area, the name
+// must be that area's name and the area must hold the offered key; note says
+// which of the two happened, for the transcript.
+func (c *collector) offeredAK(req wire.EnrollEKRequest, nodeID string) (crypto.PublicKey, []byte, string, error) {
+	akPub, err := parsePubPEM(req.AKPubPEM)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("ak_pub_pem: %w", err)
+	}
+	akName, err := base64.StdEncoding.DecodeString(req.AKNameB64)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("ak_name_b64: %w", err)
+	}
+	if req.AKPublicB64 == "" {
+		if c.requireAKPublic {
+			return nil, nil, "", c.verifier.Reject(admission.DetectAKNotBound, nodeID,
+				"the device sent no AK public area (ak_public_b64), which this collector requires")
+		}
+		return akPub, akName, "AK parsed; name not checked (device sent no AK public area)", nil
+	}
+	public, err := base64.StdEncoding.DecodeString(req.AKPublicB64)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("ak_public_b64: %w", err)
+	}
+	tpmKey, err := credactivation.AKPublic(public, akName)
+	if err != nil {
+		return nil, nil, "", c.verifier.Reject(admission.DetectAKNotBound, nodeID, "%v", err)
+	}
+	if k, ok := tpmKey.(interface{ Equal(crypto.PublicKey) bool }); !ok || !k.Equal(akPub) {
+		return nil, nil, "", c.verifier.Reject(admission.DetectAKNotBound, nodeID,
+			"ak_pub_pem is not the key in the AK public area")
+	}
+	return akPub, akName, "AK name matches its TPM public area, a restricted TPM-resident signing key", nil
+}
+
 // handleEnrollActivate: verify the recovered secret, sign the CSR, pin the device.
 func (c *collector) handleEnrollActivate(w http.ResponseWriter, r *http.Request, leaf *x509.Certificate) {
 	var req wire.EnrollActivateRequest
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, nil, err.Error())
 		return
 	}
 
-	// Single-use: consume the pending challenge whatever the outcome.
-	v, ok := c.pending.LoadAndDelete(req.EnrollID)
+	// Single-use: the pending challenge is consumed whatever the outcome.
+	pe, ok, live := c.pending.take(req.EnrollID)
 	if !ok {
 		writeErr(w, http.StatusForbidden, nil, "unknown or already-used enroll_id")
 		return
 	}
-	pe := v.(*pendingEnroll)
 	lg := pe.log
-	if lg == nil { // defensive: a pending without a log (should not happen)
-		lg = enrolllog.New(enrolllog.RoleServer, serverAgent)
-		lg.Identify(pe.nodeID, pe.platform, req.EnrollID)
-	}
-	if time.Now().After(pe.expires) {
-		lg.Fail("activate-session", fmt.Errorf("enroll_id expired"))
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
-		writeErr(w, http.StatusForbidden, nil, "enroll_id has expired")
+	fail := c.failer(w, lg, &pe.nodeID)
+	bootFP := admission.CertSHA256(leaf)
+	switch {
+	case !live:
+		fail("activate-session", http.StatusForbidden, errors.New("enroll_id has expired"))
 		return
-	}
-	if pe.bindFP != admission.CertSHA256(leaf) {
-		lg.Fail("activate-session", fmt.Errorf("enroll_id used on a different connection"))
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
-		writeErr(w, http.StatusForbidden, nil, "enroll_id was issued on a different connection")
+	case pe.bindFP != bootFP:
+		fail("activate-session", http.StatusForbidden, errors.New("enroll_id was issued on a different connection"))
 		return
 	}
 	lg.OK("activate-session", "activate arrived on the enroll channel the challenge was issued on")
 
-	// Re-check single use at the moment of issue: a bound credential spent by a
-	// parallel enrolment between ek and activate must not mint a second device.
-	if ekSHA, err := admission.EKSHA256(pe.ekPub); err == nil {
-		if err := c.checkBootstrapBinding(leaf, pe.nodeID, ekSHA); err != nil {
-			lg.Fail("check-bootstrap-binding", err)
-			c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
-			writeDetectionErr(w, http.StatusForbidden, err)
+	// enroll/ek checked this same certificate's binding. Reserve a bound
+	// credential for the rest of this request, so an enrolment opened in
+	// parallel with the same credential cannot mint a second device.
+	bound, _ := admission.BootstrapEKSHA256(leaf)
+	if bound != "" {
+		if err := c.creds.claim(bootFP); err != nil {
+			fail("claim-bootstrap", http.StatusForbidden, c.verifier.Reject(admission.DetectBootstrapReused, pe.nodeID,
+				"bootstrap credential %s: %v", short(bootFP), err))
 			return
 		}
+		defer c.creds.release(bootFP)
+		lg.OK("claim-bootstrap", "bound bootstrap credential reserved for this enrolment")
 	}
 
 	recovered, err := base64.StdEncoding.DecodeString(req.RecoveredSecretB64)
 	if err != nil {
-		lg.Fail("verify-recovered-secret", err)
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
-		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("recovered_secret_b64: %v", err))
+		fail("verify-recovered-secret", http.StatusBadRequest, fmt.Errorf("recovered_secret_b64: %w", err))
 		return
 	}
 	if !pe.challenge.Verify(recovered) {
-		lg.Fail("verify-recovered-secret", fmt.Errorf("secret does not match challenge"))
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
-		writeDetectionErr(w, http.StatusForbidden,
+		fail("verify-recovered-secret", http.StatusForbidden,
 			c.verifier.Reject(admission.DetectCredentialActivationFailed, pe.nodeID,
 				"recovered secret does not match the challenge: AK is not on this EK"))
 		return
 	}
 	lg.OK("verify-recovered-secret", "recovered secret matches the challenge (AK is on the EK)")
 
-	// Cross-check the bootstrap identity against the node we are binding the EK to.
-	if nodeNow, err := admission.NodeIDFromCert(leaf); err != nil || nodeNow != pe.nodeID {
-		lg.Fail("verify-node-id", fmt.Errorf("bootstrap node-id %q != enrolling node %q", nodeNow, pe.nodeID))
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
-		writeDetectionErr(w, http.StatusForbidden,
-			c.verifier.Reject(admission.DetectNodeIDClaimMismatch, pe.nodeID,
-				"bootstrap node-id %q does not match the enrolling node %q", nodeNow, pe.nodeID))
-		return
-	}
-	lg.OK("verify-node-id", "bootstrap node-id matches the enrolling node")
-
 	csr, err := parseCSRPEM(req.CSRPEM)
 	if err != nil {
-		lg.Fail("parse-csr", err)
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
-		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("csr_pem: %v", err))
+		fail("parse-csr", http.StatusBadRequest, fmt.Errorf("csr_pem: %w", err))
 		return
 	}
 
@@ -378,23 +395,17 @@ func (c *collector) handleEnrollActivate(w http.ResponseWriter, r *http.Request,
 	// no cert.
 	if c.provision != nil {
 		if pe.platform == "" {
-			lg.Fail("provision-ak-anchor", fmt.Errorf("no platform/class reported"))
-			c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
-			writeErr(w, http.StatusBadRequest, nil,
-				"provisioning is enabled but the device reported no platform/class; the AK trust anchor cannot be keyed")
+			fail("provision-ak-anchor", http.StatusBadRequest, errors.New(
+				"provisioning is enabled but the device reported no platform/class; the AK trust anchor cannot be keyed"))
 			return
 		}
 		corimCBOR, err := buildAKAnchorCoRIM(pe.nodeID, pe.platform, pe.akPub, c.anchorReplace)
 		if err != nil {
-			lg.Fail("provision-ak-anchor", err)
-			c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
-			writeErr(w, http.StatusInternalServerError, nil, fmt.Sprintf("building AK anchor: %v", err))
+			fail("provision-ak-anchor", http.StatusInternalServerError, fmt.Errorf("building AK anchor: %w", err))
 			return
 		}
 		if err := c.provision.submit(corimCBOR); err != nil {
-			lg.Fail("provision-ak-anchor", err)
-			c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
-			writeErr(w, http.StatusBadGateway, nil, fmt.Sprintf("provisioning AK anchor to Veraison: %v", err))
+			fail("provision-ak-anchor", http.StatusBadGateway, fmt.Errorf("provisioning AK anchor to Veraison: %w", err))
 			return
 		}
 		log.Printf("provisioned AK anchor for %s (class %s)", pe.nodeID, pe.platform)
@@ -414,21 +425,25 @@ func (c *collector) handleEnrollActivate(w http.ResponseWriter, r *http.Request,
 		Validity: c.certValidity,
 	})
 	if err != nil {
-		lg.Fail("sign-client-cert", err)
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
-		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("signing client cert: %v", err))
+		fail("sign-client-cert", http.StatusBadRequest, fmt.Errorf("signing client cert: %w", err))
 		return
 	}
 	lg.OK("sign-client-cert", "issued the per-device client certificate")
 
+	// Spend the credential before the pin goes live: if recording fails the
+	// device gets no certificate, rather than a credential that can enrol again.
+	if bound != "" {
+		if err := c.creds.consume(bootFP, pe.nodeID, ic.Entry.EKSHA256, ic.Entry.ClientCertSHA256, time.Now().UTC()); err != nil {
+			fail("consume-bootstrap", http.StatusInternalServerError, fmt.Errorf("recording bootstrap credential use: %w", err))
+			return
+		}
+		lg.OK("consume-bootstrap", "bound bootstrap credential consumed")
+	}
 	if err := c.pin(ic.Entry); err != nil {
-		lg.Fail("pin-device", err)
-		c.finishServerLog(lg, enrolllog.OutcomeFailed, pe.nodeID)
-		writeErr(w, http.StatusInternalServerError, nil, err.Error())
+		fail("pin-device", statusFor(err, http.StatusInternalServerError), err)
 		return
 	}
 	lg.OK("pin-device", "device credential recorded in the pin registry")
-	c.consumeBootstrap(leaf, pe.nodeID, ic.Entry.EKSHA256, ic.Entry.ClientCertSHA256)
 	c.finishServerLog(lg, enrolllog.OutcomeEnrolled, pe.nodeID)
 	log.Printf("enrolled %s (ek %s)", pe.nodeID, ic.Entry.EKSHA256)
 	c.record(events.Event{
@@ -443,10 +458,10 @@ func (c *collector) handleEnrollActivate(w http.ResponseWriter, r *http.Request,
 
 // handleAttestChallenge: open a verifier session and hand back its nonce.
 func (c *collector) handleAttestChallenge(w http.ResponseWriter, r *http.Request, leaf *x509.Certificate) {
-	nodeID, _ := admission.NodeIDFromCert(leaf) // already verified by attestOnly
 	sessionURL, nonce, err := c.veraison.openSession()
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, nil, fmt.Sprintf("opening verifier session: %v", err))
+		log.Printf("opening verifier session: %v", err)
+		writeErr(w, http.StatusBadGateway, nil, "opening verifier session failed")
 		return
 	}
 	id, err := randomID()
@@ -454,34 +469,29 @@ func (c *collector) handleAttestChallenge(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, nil, err.Error())
 		return
 	}
-	c.attests.Store(id, &pendingAttest{
-		sessionURL: sessionURL,
-		nodeID:     nodeID,
-		bindFP:     admission.CertSHA256(leaf),
-		expires:    time.Now().Add(c.attestTTL),
-	})
+	if err := c.attests.put(id, &pendingAttest{sessionURL: sessionURL, bindFP: admission.CertSHA256(leaf)}, c.attestTTL); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, nil, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, wire.ChallengeResponse{AttestID: id, NonceB64: nonce})
 }
 
 // handleAttestEvidence: bind the bundle to the channel, relay it to Veraison.
 func (c *collector) handleAttestEvidence(w http.ResponseWriter, r *http.Request, leaf *x509.Certificate) {
-	id := r.URL.Query().Get(wire.QueryAttestID)
-	v, ok := c.attests.LoadAndDelete(id)
-	if !ok {
+	pa, ok, live := c.attests.take(r.URL.Query().Get(wire.QueryAttestID))
+	switch {
+	case !ok:
 		writeErr(w, http.StatusForbidden, nil, "unknown or already-used attest_id")
 		return
-	}
-	pa := v.(*pendingAttest)
-	if time.Now().After(pa.expires) {
+	case !live:
 		writeErr(w, http.StatusForbidden, nil, "attest_id has expired")
 		return
-	}
-	if pa.bindFP != admission.CertSHA256(leaf) {
+	case pa.bindFP != admission.CertSHA256(leaf):
 		writeErr(w, http.StatusForbidden, nil, "attest_id was issued on a different connection")
 		return
 	}
 
-	wireBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	wireBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("reading evidence: %v", err))
 		return
@@ -498,7 +508,8 @@ func (c *collector) handleAttestEvidence(w http.ResponseWriter, r *http.Request,
 
 	ear, err := c.veraison.submit(pa.sessionURL, wireBytes)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, nil, fmt.Sprintf("submitting to verifier: %v", err))
+		log.Printf("submitting evidence for %s to the verifier: %v", b.NodeID, err)
+		writeErr(w, http.StatusBadGateway, nil, "submitting to verifier failed")
 		return
 	}
 	tier := events.TierFromEAR(ear)
@@ -508,28 +519,20 @@ func (c *collector) handleAttestEvidence(w http.ResponseWriter, r *http.Request,
 		NodeID: b.NodeID, Phase: events.PhaseAttest, Action: events.ActionAttestEvidence,
 		Result: events.ResultOK, Tier: tier, Detail: tier, EAR: events.JWTFromEAR(ear),
 	})
-	// Record the latest endorsement for the services API before the EAR bytes are
-	// wrapped below, so the store keeps the signed EAR verbatim. Platform comes from
-	// the pin, if the device is still enrolled.
+	// Platform comes from the pin, if the device is still enrolled.
 	var platform string
 	if entry, ok := c.reg.ByNodeID(b.NodeID); ok {
 		platform = entry.Platform
 	}
-	c.endorsements.put(b.NodeID, tier, platform, time.Now(), ear)
-	// The EAR is passed through verbatim. If the verifier returned something that is
-	// not itself JSON (e.g. a bare JWT), wrap it as a JSON string so the response
-	// stays well-formed.
-	if !json.Valid(ear) {
-		ear, _ = json.Marshal(string(ear))
-	}
-	writeJSON(w, http.StatusOK, wire.EvidenceResponse{EAR: ear, Tier: tier})
+	rec := c.endorsements.put(b.NodeID, tier, platform, time.Now(), ear)
+	writeJSON(w, http.StatusOK, wire.EvidenceResponse{EAR: rec.EAR, Tier: tier})
 }
 
 // handleAttestRenew: re-sign a per-device cert from a fresh CSR, reusing the EK
 // binding from the pin. No credential activation -- the live mTLS channel already
 // proved the device holds the current credential.
 func (c *collector) handleAttestRenew(w http.ResponseWriter, r *http.Request, leaf *x509.Certificate) {
-	nodeID, _ := admission.NodeIDFromCert(leaf)
+	nodeID, _ := admission.NodeIDFromCert(leaf) // attestOnly verified it
 	entry, ok := c.reg.ByNodeID(nodeID)
 	if !ok {
 		writeErr(w, http.StatusForbidden, nil, "device is not enrolled")
@@ -537,7 +540,7 @@ func (c *collector) handleAttestRenew(w http.ResponseWriter, r *http.Request, le
 	}
 
 	var req wire.RenewRequest
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, nil, err.Error())
 		return
 	}
@@ -562,7 +565,7 @@ func (c *collector) handleAttestRenew(w http.ResponseWriter, r *http.Request, le
 		return
 	}
 	if err := c.pin(ic.Entry); err != nil {
-		writeErr(w, http.StatusInternalServerError, nil, err.Error())
+		writeDetectionErr(w, statusFor(err, http.StatusInternalServerError), err)
 		return
 	}
 	log.Printf("renewed %s", nodeID)
@@ -586,7 +589,8 @@ func (c *collector) recordDetection(d admission.Detection) {
 	phase, action := events.PhaseAttest, events.ActionAttestEvidence
 	switch d.Kind {
 	case admission.DetectBootstrapCertInvalid, admission.DetectEKChainInvalid, admission.DetectEKNotEndorsed,
-		admission.DetectBootstrapEKMismatch, admission.DetectBootstrapReused, admission.DetectBootstrapUnbound:
+		admission.DetectBootstrapEKMismatch, admission.DetectBootstrapReused, admission.DetectBootstrapUnbound,
+		admission.DetectAKNotBound:
 		phase, action = events.PhaseEnroll, events.ActionEnrollEK
 	case admission.DetectCredentialActivationFailed, admission.DetectNodeIDClaimMismatch:
 		phase, action = events.PhaseEnroll, events.ActionEnrollActivate
@@ -612,6 +616,56 @@ func (c *collector) pin(e admission.Entry) error {
 
 // --- small helpers ---
 
+// maxPending caps each table of open challenges, so a client that opens
+// sessions and never finishes them cannot grow memory without bound.
+const maxPending = 10000
+
+// ttlMap holds single-use challenges by id until taken or expired. The zero
+// value is ready to use.
+type ttlMap[T any] struct {
+	mu sync.Mutex
+	m  map[string]ttlEntry[T]
+}
+
+type ttlEntry[T any] struct {
+	v       T
+	expires time.Time
+}
+
+// put stores v under id for ttl, first dropping expired entries. A full table
+// is an error.
+func (t *ttlMap[T]) put(id string, v T, ttl time.Duration) error {
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.m == nil {
+		t.m = map[string]ttlEntry[T]{}
+	}
+	for k, e := range t.m {
+		if now.After(e.expires) {
+			delete(t.m, k)
+		}
+	}
+	if len(t.m) >= maxPending {
+		return errors.New("too many open challenges; retry later")
+	}
+	t.m[id] = ttlEntry[T]{v: v, expires: now.Add(ttl)}
+	return nil
+}
+
+// take removes the entry for id and returns it. ok is false if there is none;
+// live is false if it had expired.
+func (t *ttlMap[T]) take(id string) (v T, ok, live bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.m[id]
+	if !ok {
+		return v, false, false
+	}
+	delete(t.m, id)
+	return e.v, true, time.Now().Before(e.expires)
+}
+
 func peerLeaf(r *http.Request) *x509.Certificate {
 	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 		return nil
@@ -627,11 +681,29 @@ func randomID() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-func readJSON(r *http.Request, v any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+// short abbreviates a fingerprint for a log line.
+func short(s string) string {
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
+}
+
+// readJSON decodes a request body of at most maxBody bytes into v.
+func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
+	return decodeJSON(http.MaxBytesReader(w, r.Body, maxBody), v)
+}
+
+// decodeJSON decodes exactly one JSON value into v: unknown fields and
+// anything after the value are errors.
+func decodeJSON(rd io.Reader, v any) error {
+	dec := json.NewDecoder(rd)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return fmt.Errorf("decoding request body: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("decoding request body: trailing data after the JSON value")
 	}
 	return nil
 }
@@ -654,6 +726,15 @@ func writeDetectionErr(w http.ResponseWriter, code int, err error) {
 		return
 	}
 	writeErr(w, code, nil, err.Error())
+}
+
+// statusFor is 403 for a Detection and plain otherwise.
+func statusFor(err error, plain int) int {
+	var d admission.Detection
+	if errors.As(err, &d) {
+		return http.StatusForbidden
+	}
+	return plain
 }
 
 func parseCertPEM(s string) (*x509.Certificate, error) {

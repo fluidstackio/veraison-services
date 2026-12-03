@@ -40,8 +40,8 @@ type fakeAgent struct {
 
 func (f *fakeAgent) EKCertPEM() (string, error) { return "EK-CERT-PEM", nil }
 
-func (f *fakeAgent) AK() (string, []byte, error) {
-	return "AK-PUB-PEM", []byte{0x00, 0x0b, 1, 2, 3}, nil
+func (f *fakeAgent) AK() (string, []byte, []byte, error) {
+	return "AK-PUB-PEM", []byte{0x00, 0x0b, 1, 2, 3}, []byte("AK-PUBLIC-AREA"), nil
 }
 
 func (f *fakeAgent) ActivateCredential(cred, secret []byte) ([]byte, error) {
@@ -94,13 +94,14 @@ func writeJSON(t *testing.T, w http.ResponseWriter, v any) {
 func TestEnrollFlow(t *testing.T) {
 	ag := &fakeAgent{recovered: []byte("the-secret")}
 	var gotActivate wire.EnrollActivateRequest
-	var gotPlatform, issued string
+	var gotPlatform, gotAKPublic, issued string
 
 	mux := http.NewServeMux()
 	mux.HandleFunc(wire.PathEnrollEK, func(w http.ResponseWriter, r *http.Request) {
 		var req wire.EnrollEKRequest
 		_ = json.Unmarshal(mustReadAll(r.Body), &req)
 		gotPlatform = req.Platform
+		gotAKPublic = req.AKPublicB64
 		writeJSON(t, w, wire.EnrollEKResponse{
 			EnrollID:      "e1",
 			CredBlobB64:   base64.StdEncoding.EncodeToString([]byte("CRED")),
@@ -138,6 +139,9 @@ func TestEnrollFlow(t *testing.T) {
 	}
 	if gotActivate.EnrollID != "e1" || gotActivate.CSRPEM == "" {
 		t.Fatalf("activate request incomplete: %+v", gotActivate)
+	}
+	if want := base64.StdEncoding.EncodeToString([]byte("AK-PUBLIC-AREA")); gotAKPublic != want {
+		t.Fatalf("AK public area not sent to enroll/ek: %q", gotAKPublic)
 	}
 	if gotPlatform != "opengear-cm8100/25.11.2" {
 		t.Fatalf("platform not sent to enroll/ek: %q", gotPlatform)

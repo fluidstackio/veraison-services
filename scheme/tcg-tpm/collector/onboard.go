@@ -9,8 +9,8 @@ import (
 	"compress/gzip"
 	"crypto"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -66,13 +66,14 @@ const (
 // onboardStore persists issued credentials. Keyed by certificate fingerprint,
 // which is what the enrol path can read off the client leaf.
 type onboardStore struct {
-	path string
-	mu   sync.Mutex
-	recs map[string]*onboardRecord
+	path     string
+	mu       sync.Mutex
+	recs     map[string]*onboardRecord
+	inflight map[string]bool // fingerprints claimed by an enrolment in progress
 }
 
 func newOnboardStore(path string) (*onboardStore, error) {
-	s := &onboardStore{path: path, recs: map[string]*onboardRecord{}}
+	s := &onboardStore{path: path, recs: map[string]*onboardRecord{}, inflight: map[string]bool{}}
 	if path == "" {
 		return s, nil
 	}
@@ -83,16 +84,33 @@ func newOnboardStore(path string) (*onboardStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading onboard store: %w", err)
 	}
+	if s.recs, err = parseOnboardStore(data); err != nil {
+		return nil, fmt.Errorf("onboard store %s: %w", path, err)
+	}
+	return s, nil
+}
+
+// parseOnboardStore reads the persisted records, refusing any it could not
+// enforce single use on: a fingerprint that is not a sha-256, a record filed
+// under another key, or an unknown status.
+func parseOnboardStore(data []byte) (map[string]*onboardRecord, error) {
 	var on struct {
 		Credentials map[string]*onboardRecord `json:"credentials"`
 	}
 	if err := json.Unmarshal(data, &on); err != nil {
-		return nil, fmt.Errorf("parsing onboard store: %w", err)
+		return nil, err
 	}
-	if on.Credentials != nil {
-		s.recs = on.Credentials
+	recs := map[string]*onboardRecord{}
+	for fp, r := range on.Credentials {
+		switch {
+		case r == nil || !admission.IsSHA256Hex(fp) || r.Fingerprint != fp:
+			return nil, fmt.Errorf("credential %q: missing or misfiled record", fp)
+		case r.Status != onboardIssued && r.Status != onboardConsumed && r.Status != onboardSuperseded && r.Status != onboardRevoked:
+			return nil, fmt.Errorf("credential %s: unknown status %q", fp, r.Status)
+		}
+		recs[fp] = r
 	}
-	return s, nil
+	return recs, nil
 }
 
 // saveLocked writes the store atomically (0600). Caller holds mu.
@@ -106,11 +124,7 @@ func (s *onboardStore) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
+	return writeFileAtomic(s.path, append(data, '\n'))
 }
 
 // issue records a new credential and supersedes any still-live one for the
@@ -139,19 +153,56 @@ func (s *onboardStore) get(fp string) (onboardRecord, bool) {
 	return *r, true
 }
 
+// usableLocked is nil if the credential fp may open an enrolment: unknown
+// (minted elsewhere, e.g. by fs-bootstrap-cert) or issued. Caller holds mu.
+func (s *onboardStore) usableLocked(fp string) error {
+	if r, ok := s.recs[fp]; ok && r.Status != onboardIssued {
+		return fmt.Errorf("credential is %s", r.Status)
+	}
+	return nil
+}
+
+// usable is usableLocked for callers that do not hold mu.
+func (s *onboardStore) usable(fp string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.usableLocked(fp)
+}
+
+// claim reserves a usable credential for one enrolment until release, so two
+// enrolments opened with the same credential cannot both complete.
+func (s *onboardStore) claim(fp string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usableLocked(fp); err != nil {
+		return err
+	}
+	if s.inflight[fp] {
+		return errors.New("credential is in use by another enrolment")
+	}
+	s.inflight[fp] = true
+	return nil
+}
+
+func (s *onboardStore) release(fp string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.inflight, fp)
+}
+
 // consume marks a credential used. An unknown fingerprint (a bound credential
 // minted outside this collector, e.g. by fs-bootstrap-cert) is recorded on
 // first use so it, too, is single-use from then on.
 func (s *onboardStore) consume(fp, nodeID, ekSHA, clientFP string, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.usableLocked(fp); err != nil {
+		return err
+	}
 	r, ok := s.recs[fp]
 	if !ok {
-		r = &onboardRecord{Fingerprint: fp, NodeID: nodeID, EKSHA256: ekSHA, IssuedBy: "external", IssuedAt: now, Status: onboardIssued}
+		r = &onboardRecord{Fingerprint: fp, NodeID: nodeID, EKSHA256: ekSHA, IssuedBy: "external", IssuedAt: now}
 		s.recs[fp] = r
-	}
-	if r.Status != onboardIssued {
-		return fmt.Errorf("credential is %s", r.Status)
 	}
 	r.Status = onboardConsumed
 	r.ConsumedAt = &now
@@ -188,11 +239,9 @@ func (s *onboardStore) list() []onboardRecord {
 type onboardConfig struct {
 	caCert       *x509.Certificate
 	caKey        crypto.Signer
-	store        *onboardStore
-	publicURL    string            // what devices dial
-	serverPin    string            // SPKI sha-256 of the collector server cert
-	attestorBins map[string]string // arch -> path of a cross-built fs-tpm-attestor
-	packagingDir string            // holds first-boot.sh and templates/fs-attestor.conf.in
+	publicURL    string // what devices dial
+	serverPin    string // SPKI sha-256 of the collector server cert
+	packagingDir string // holds first-boot.sh and templates/fs-attestor.conf.in
 	defaultTTL   time.Duration
 	maxTTL       time.Duration
 }
@@ -227,7 +276,13 @@ type onboardJSON struct {
 	BootstrapKeyPEM  string    `json:"bootstrap_key_pem"`
 }
 
-var nodeIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+var (
+	nodeIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	// collectorURLRe admits an https URL whose every character is inert inside
+	// the double-quoted shell assignment the bundle config makes of it.
+	collectorURLRe = regexp.MustCompile(`^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$`)
+	placeholderRe  = regexp.MustCompile(`@[A-Z_]+@`)
+)
 
 // handleOnboard issues a credential and returns the bundle.
 func (c *collector) handleOnboard(w http.ResponseWriter, r *http.Request, leaf *x509.Certificate) {
@@ -237,7 +292,7 @@ func (c *collector) handleOnboard(w http.ResponseWriter, r *http.Request, leaf *
 		return
 	}
 	var req onboardRequest
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, nil, err.Error())
 		return
 	}
@@ -246,7 +301,7 @@ func (c *collector) handleOnboard(w http.ResponseWriter, r *http.Request, leaf *
 		return
 	}
 	req.EKSHA256 = strings.ToLower(strings.TrimSpace(req.EKSHA256))
-	if b, err := hex.DecodeString(req.EKSHA256); err != nil || len(b) != 32 {
+	if !admission.IsSHA256Hex(req.EKSHA256) {
 		writeErr(w, http.StatusBadRequest, nil, "ek_sha256 must be the 64-hex sha-256 of the device EK public key")
 		return
 	}
@@ -254,6 +309,10 @@ func (c *collector) handleOnboard(w http.ResponseWriter, r *http.Request, leaf *
 		// The inventory is the source of truth for which TPMs we own; issuing
 		// for an EK outside it would let the credential enrol a box we do not.
 		writeErr(w, http.StatusConflict, nil, "ek_sha256 is not in the endorsed EK inventory")
+		return
+	}
+	if req.Platform != "" && !platformRe.MatchString(req.Platform) {
+		writeErr(w, http.StatusBadRequest, nil, "platform must be 1-128 of [A-Za-z0-9._:/+-], starting alphanumeric")
 		return
 	}
 	ttl := oc.defaultTTL
@@ -281,15 +340,15 @@ func (c *collector) handleOnboard(w http.ResponseWriter, r *http.Request, leaf *
 		writeErr(w, http.StatusBadRequest, nil, "format must be tar or json")
 		return
 	}
-	binPath := oc.attestorBins[arch]
-	if format == "tar" && binPath == "" {
-		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("no attestor build for arch %q on this collector (have: %s)", arch, strings.Join(archList(oc.attestorBins), ", ")))
+	build, haveBuild := c.attestors[arch]
+	if format == "tar" && !haveBuild {
+		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("no attestor build for arch %q on this collector (have: %s)", arch, strings.Join(archList(c.attestors), ", ")))
 		return
 	}
 	collectorURL := oc.publicURL
 	if req.CollectorURL != "" {
-		if !strings.HasPrefix(req.CollectorURL, "https://") {
-			writeErr(w, http.StatusBadRequest, nil, "collector_url must be https://")
+		if !collectorURLRe.MatchString(req.CollectorURL) {
+			writeErr(w, http.StatusBadRequest, nil, "collector_url must be https://host[:port][/path] using [A-Za-z0-9._~/-]")
 			return
 		}
 		collectorURL = req.CollectorURL
@@ -307,12 +366,26 @@ func (c *collector) handleOnboard(w http.ResponseWriter, r *http.Request, leaf *
 		Serial: bs.Cert.SerialNumber.Text(16), IssuedAt: time.Now().UTC(), IssuedBy: leaf.Subject.CommonName,
 		NotAfter: bs.Cert.NotAfter.UTC(),
 	}
-	if err := oc.store.issue(rec); err != nil {
+	// Build the response before recording the credential, so a failure here
+	// does not supersede the node's previous credential for nothing.
+	var tgz []byte
+	if format == "tar" {
+		tgz, err = buildBundle(bundleInputs{
+			nodeID: req.NodeID, platform: req.Platform, collectorURL: collectorURL, serverPin: oc.serverPin,
+			ekSHA256: req.EKSHA256, notAfter: rec.NotAfter, fingerprint: bs.SHA256,
+			bootstrapCert: bs.CertPEM, bootstrapKey: bs.KeyPEM, attestor: build.data, packagingDir: oc.packagingDir,
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, nil, fmt.Sprintf("building bundle: %v", err))
+			return
+		}
+	}
+	if err := c.creds.issue(rec); err != nil {
 		writeErr(w, http.StatusInternalServerError, nil, fmt.Sprintf("recording credential: %v", err))
 		return
 	}
-	log.Printf("onboard: issued bootstrap credential %s for %s (ek %s, until %s) to %s",
-		bs.SHA256[:12], req.NodeID, req.EKSHA256[:12], rec.NotAfter.Format(time.RFC3339), rec.IssuedBy)
+	log.Printf("onboard: issued bootstrap credential %s for %s (ek %s, until %s) to %q",
+		short(bs.SHA256), req.NodeID, short(req.EKSHA256), rec.NotAfter.Format(time.RFC3339), rec.IssuedBy)
 	c.record(events.Event{
 		NodeID: req.NodeID, Phase: events.PhaseEnroll, Action: events.ActionEnrollOnboard,
 		Result: events.ResultOK, Detail: "issued",
@@ -328,23 +401,13 @@ func (c *collector) handleOnboard(w http.ResponseWriter, r *http.Request, leaf *
 		})
 		return
 	}
-	tgz, err := buildBundle(bundleInputs{
-		nodeID: req.NodeID, platform: req.Platform, collectorURL: collectorURL, serverPin: oc.serverPin,
-		ekSHA256: req.EKSHA256, notAfter: rec.NotAfter, fingerprint: bs.SHA256,
-		bootstrapCert: bs.CertPEM, bootstrapKey: bs.KeyPEM, attestorPath: binPath, packagingDir: oc.packagingDir,
-	})
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, nil, fmt.Sprintf("building bundle: %v", err))
-		return
-	}
-	name := "og-" + req.NodeID + ".tar.gz"
 	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="og-`+req.NodeID+`.tar.gz"`)
 	w.WriteHeader(http.StatusCreated)
 	_, _ = w.Write(tgz)
 }
 
-func archList(m map[string]string) []string {
+func archList[V any](m map[string]V) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
 		out = append(out, k)
@@ -361,7 +424,7 @@ func (c *collector) handleOnboardList(w http.ResponseWriter, r *http.Request, _ 
 	}
 	writeJSON(w, http.StatusOK, struct {
 		Credentials []onboardRecord `json:"credentials"`
-	}{c.onboard.store.list()})
+	}{c.creds.list()})
 }
 
 // handleOnboardRevoke marks a credential unusable before its expiry.
@@ -371,7 +434,11 @@ func (c *collector) handleOnboardRevoke(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	fp := strings.ToLower(r.PathValue("fp"))
-	found, err := c.onboard.store.revoke(fp, time.Now().UTC())
+	if !admission.IsSHA256Hex(fp) {
+		writeErr(w, http.StatusBadRequest, nil, "credential fingerprint must be 64 hex chars")
+		return
+	}
+	found, err := c.creds.revoke(fp, time.Now().UTC())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, nil, err.Error())
 		return
@@ -380,14 +447,15 @@ func (c *collector) handleOnboardRevoke(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusNotFound, nil, "no such credential")
 		return
 	}
-	log.Printf("onboard: credential %s revoked by %s", fp[:12], leaf.Subject.CommonName)
-	rec, _ := c.onboard.store.get(fp)
+	log.Printf("onboard: credential %s revoked by %q", short(fp), leaf.Subject.CommonName)
+	rec, _ := c.creds.get(fp)
 	writeJSON(w, http.StatusOK, rec)
 }
 
 // checkBootstrapBinding is the enrol-path half of onboarding: a bound credential
-// must name the EK the device offers, and must not have been used or revoked.
-// It returns a detection to reject with, or nil.
+// must name the EK the device offers, must not outlive the cap on bound
+// credentials, and must not have been used or revoked. It returns a detection
+// to reject with, or nil.
 func (c *collector) checkBootstrapBinding(leaf *x509.Certificate, nodeID, offeredEK string) error {
 	bound, err := admission.BootstrapEKSHA256(leaf)
 	if err != nil {
@@ -402,27 +470,18 @@ func (c *collector) checkBootstrapBinding(leaf *x509.Certificate, nodeID, offere
 	}
 	if bound != offeredEK {
 		return c.verifier.Reject(admission.DetectBootstrapEKMismatch, nodeID,
-			"bootstrap credential is bound to EK %s but the device offered EK %s", bound[:12], offeredEK[:12])
+			"bootstrap credential is bound to EK %s but the device offered EK %s", short(bound), short(offeredEK))
 	}
-	if c.onboard != nil {
-		if rec, ok := c.onboard.store.get(admission.CertSHA256(leaf)); ok && rec.Status != onboardIssued {
-			return c.verifier.Reject(admission.DetectBootstrapReused, nodeID,
-				"bootstrap credential %s is %s", rec.Fingerprint[:12], rec.Status)
-		}
+	// An hour of slack over the cap for issuers that backdate NotBefore.
+	if life := leaf.NotAfter.Sub(leaf.NotBefore); life > admission.MaxBoundBootstrapValidity+time.Hour {
+		return c.verifier.Reject(admission.DetectBootstrapCertInvalid, nodeID,
+			"EK-bound bootstrap credential is valid for %s, beyond the %s cap", life, admission.MaxBoundBootstrapValidity)
+	}
+	fp := admission.CertSHA256(leaf)
+	if err := c.creds.usable(fp); err != nil {
+		return c.verifier.Reject(admission.DetectBootstrapReused, nodeID, "bootstrap credential %s: %v", short(fp), err)
 	}
 	return nil
-}
-
-// consumeBootstrap retires a bound credential after the enrolment it opened
-// succeeded. Unbound (legacy) credentials are left alone.
-func (c *collector) consumeBootstrap(leaf *x509.Certificate, nodeID, ekSHA, clientFP string) {
-	bound, _ := admission.BootstrapEKSHA256(leaf)
-	if bound == "" || c.onboard == nil {
-		return
-	}
-	if err := c.onboard.store.consume(admission.CertSHA256(leaf), nodeID, ekSHA, clientFP, time.Now().UTC()); err != nil {
-		log.Printf("onboard: consuming credential for %s: %v", nodeID, err)
-	}
 }
 
 // --- bundle ---
@@ -430,8 +489,8 @@ func (c *collector) consumeBootstrap(leaf *x509.Certificate, nodeID, ekSHA, clie
 type bundleInputs struct {
 	nodeID, platform, collectorURL, serverPin, ekSHA256, fingerprint string
 	notAfter                                                         time.Time
-	bootstrapCert, bootstrapKey                                      []byte
-	attestorPath, packagingDir                                       string
+	bootstrapCert, bootstrapKey, attestor                            []byte
+	packagingDir                                                     string
 }
 
 // buildBundle produces the same layout as packaging/package-device.sh, from the
@@ -446,17 +505,13 @@ func buildBundle(in bundleInputs) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("packaging dir: %w", err)
 	}
-	attestor, err := os.ReadFile(in.attestorPath)
-	if err != nil {
-		return nil, fmt.Errorf("attestor binary: %w", err)
-	}
 	conf := string(tmpl)
 	for k, v := range map[string]string{
 		"@NODE_ID@": in.nodeID, "@PLATFORM@": in.platform, "@COLLECTOR_URL@": in.collectorURL, "@SERVER_PIN@": in.serverPin,
 	} {
 		conf = strings.ReplaceAll(conf, k, v)
 	}
-	if regexp.MustCompile(`@[A-Z_]+@`).MatchString(conf) {
+	if placeholderRe.MatchString(conf) {
 		return nil, fmt.Errorf("config template has unrendered placeholders")
 	}
 	readme := fmt.Sprintf(`Bring-up bundle for %s
@@ -488,7 +543,7 @@ On the device, as root:  ./first-boot.sh
 		mode int64
 		data []byte
 	}{
-		{"fs-tpm-attestor", 0o755, attestor},
+		{"fs-tpm-attestor", 0o755, in.attestor},
 		{"first-boot.sh", 0o755, firstBoot},
 		{"fs-attestor.conf", 0o600, []byte(conf)},
 		{"README.txt", 0o644, []byte(readme)},

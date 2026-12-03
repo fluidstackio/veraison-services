@@ -66,7 +66,7 @@ func baselineFlow(ag tpmAgent, httpc *http.Client, base string) (*wire.BaselineR
 	if err != nil {
 		return nil, fmt.Errorf("quote: %w", err)
 	}
-	akPEM, _, err := ag.AK()
+	akPEM, _, _, err := ag.AK()
 	if err != nil {
 		return nil, fmt.Errorf("reading AK: %w", err)
 	}

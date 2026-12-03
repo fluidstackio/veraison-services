@@ -19,7 +19,7 @@ import (
 	"github.com/veraison/services/scheme/tcg-tpm/wire"
 )
 
-func withAttestorBuild(t *testing.T, e *testEnv, data []byte) attestorBuild {
+func withAttestorBuild(t testing.TB, e *testEnv, data []byte) attestorBuild {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "fs-tpm-attestor")
 	if err := os.WriteFile(p, data, 0o755); err != nil {
@@ -47,8 +47,8 @@ func TestActivate_OffersAttestorWhenDifferent(t *testing.T) {
 			t.Fatalf("enroll/ek: %s %s", r1.Status, detectionOf(t, r1))
 		}
 		ch := decode[wire.EnrollEKResponse](t, r1)
-		v, _ := e.c.pending.Load(ch.EnrollID)
-		secret := v.(*pendingEnroll).challenge.Secret
+		pe, _ := e.c.pending.load(ch.EnrollID)
+		secret := pe.challenge.Secret
 		body, _ := json.Marshal(wire.EnrollActivateRequest{
 			EnrollID: ch.EnrollID, RecoveredSecretB64: base64.StdEncoding.EncodeToString(secret), CSRPEM: mkCSR(t), Attestor: info,
 		})
@@ -70,13 +70,13 @@ func TestActivate_OffersAttestorWhenDifferent(t *testing.T) {
 	}
 	// The bootstrap credential is now consumed; use the issued one for the rest.
 	// (A device running the shipped build gets an offer that is not required.)
-	e.c.onboard.store.recs = map[string]*onboardRecord{}
+	e.c.creds.recs = map[string]*onboardRecord{}
 	resp = activate(&wire.AttestorInfo{Version: wire.AttestorVersion, Arch: "arm64", SHA256: build.sha256})
 	if resp.Attestor == nil || resp.Attestor.Required {
 		t.Fatalf("current build should not be required: %+v", resp.Attestor)
 	}
 	// An arch we have no build for gets no offer at all.
-	e.c.onboard.store.recs = map[string]*onboardRecord{}
+	e.c.creds.recs = map[string]*onboardRecord{}
 	resp = activate(&wire.AttestorInfo{Version: "x", Arch: "riscv64"})
 	if resp.Attestor != nil {
 		t.Fatalf("unexpected offer for unknown arch: %+v", resp.Attestor)

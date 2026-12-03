@@ -165,7 +165,7 @@ func run(args []string) error {
 		Addr:    cfg.listen,
 		Handler: mux,
 		TLSConfig: &tls.Config{
-			MinVersion:       tls.VersionTLS12,
+			MinVersion:       tls.VersionTLS13,
 			Certificates:     []tls.Certificate{serverCert},
 			ClientAuth:       tls.RequireAndVerifyClientCert,
 			ClientCAs:        enrollPool,

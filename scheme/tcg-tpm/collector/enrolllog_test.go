@@ -19,7 +19,7 @@ import (
 
 // sealedFor builds a device-signed sealed transcript for nodeID using an issued
 // enrollment cert + key, optionally returning the raw Sealed to mutate.
-func sealedFor(t *testing.T, e *testEnv, nodeID string) (*enrolllog.Sealed, crypto.Signer) {
+func sealedFor(t testing.TB, e *testEnv, nodeID string) (*enrolllog.Sealed, crypto.Signer) {
 	t.Helper()
 	devCert := e.enrollPinnedDevice(t, nodeID)
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: devCert.Certificate[0]})
@@ -37,7 +37,7 @@ func sealedFor(t *testing.T, e *testEnv, nodeID string) (*enrolllog.Sealed, cryp
 	return sealed, key
 }
 
-func postLog(t *testing.T, e *testEnv, bootNode string, sealed *enrolllog.Sealed) *http.Response {
+func postLog(t testing.TB, e *testEnv, bootNode string, sealed *enrolllog.Sealed) *http.Response {
 	t.Helper()
 	boot := mkClientCert(t, e.bootstrapCA, e.bootstrapKey, bootNode)
 	sealedJSON, _ := json.Marshal(sealed)

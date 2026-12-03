@@ -37,12 +37,13 @@ func (c *collector) finishServerLog(lg *enrolllog.Log, outcome, nodeID string) {
 		log.Printf("enrolllog: writing server transcript: %v", err)
 		return
 	}
-	log.Printf("enrollment log (server) sealed %s -> %s", sealed.Hash[:16], path)
+	log.Printf("enrollment log (server) sealed %s -> %s", short(sealed.Hash), path)
 }
 
 // handleEnrollLog accepts the device's signed enrollment transcript, verifies its
-// signature against the per-device cert it carries (which must be one we issued for
-// this node), and stores it next to the server's own transcript.
+// signature against the per-device cert it carries (which must be the credential
+// currently pinned for this node), and stores it next to the server's own
+// transcript.
 func (c *collector) handleEnrollLog(w http.ResponseWriter, r *http.Request, leaf *x509.Certificate) {
 	nodeID, err := admission.NodeIDFromCert(leaf)
 	if err != nil {
@@ -51,7 +52,7 @@ func (c *collector) handleEnrollLog(w http.ResponseWriter, r *http.Request, leaf
 	}
 
 	var up wire.EnrollLogUpload
-	if err := readJSON(r, &up); err != nil {
+	if err := readJSON(w, r, &up); err != nil {
 		writeErr(w, http.StatusBadRequest, nil, err.Error())
 		return
 	}
@@ -62,26 +63,29 @@ func (c *collector) handleEnrollLog(w http.ResponseWriter, r *http.Request, leaf
 	}
 
 	// The device signs with the key it just enrolled and carries the issued cert.
-	// Trust the signature only if that cert is one we issued for this same node.
+	// Trust the signature only if that cert is the one pinned for this node.
 	signerCert, err := parseCertPEM(sealed.SignerCert)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("signer_cert: %v", err))
 		return
 	}
-	if _, err := signerCert.Verify(x509.VerifyOptions{
-		Roots:     c.enrollPool,
-		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageAny},
-	}); err != nil {
-		writeErr(w, http.StatusForbidden, nil, fmt.Sprintf("signer cert does not chain to the enrollment CA: %v", err))
-		return
-	}
-	if signerNode, err := admission.NodeIDFromCert(signerCert); err != nil || signerNode != nodeID {
-		writeErr(w, http.StatusForbidden, nil,
-			fmt.Sprintf("signer cert node-id %q does not match the uploading node %q", signerNode, nodeID))
+	pin, ok := c.reg.ByNodeID(nodeID)
+	if !ok || pin.ClientCertSHA256 != admission.CertSHA256(signerCert) || !admission.ChainsTo(signerCert, c.enrollPool) {
+		writeErr(w, http.StatusForbidden, nil, fmt.Sprintf("signer cert is not the credential pinned for node %q", nodeID))
 		return
 	}
 	if err := enrolllog.Verify(&sealed, signerCert.PublicKey); err != nil {
 		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("log signature: %v", err))
+		return
+	}
+	// Store exactly what the signature covers: the canonical transcript, not
+	// the uploaded bytes, which may carry fields the hash never saw.
+	t, err := sealed.Decode()
+	if err == nil {
+		sealed.Transcript, err = json.Marshal(t)
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("transcript: %v", err))
 		return
 	}
 
@@ -95,7 +99,7 @@ func (c *collector) handleEnrollLog(w http.ResponseWriter, r *http.Request, leaf
 		writeErr(w, http.StatusInternalServerError, nil, fmt.Sprintf("storing log: %v", err))
 		return
 	}
-	log.Printf("enrollment log (client) verified %s -> %s", sealed.Hash[:16], path)
+	log.Printf("enrollment log (client) verified %s -> %s", short(sealed.Hash), path)
 	writeJSON(w, http.StatusOK, wire.EnrollLogResponse{Stored: true, Hash: sealed.Hash})
 }
 

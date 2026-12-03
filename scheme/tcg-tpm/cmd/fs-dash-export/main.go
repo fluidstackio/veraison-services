@@ -561,6 +561,7 @@ var severity = map[string]string{
 	"ek-mismatch":                  "critical",
 	"channel-identity-mismatch":    "critical",
 	"credential-activation-failed": "high",
+	"ak-not-bound":                 "critical",
 	"unpinned-client":              "high",
 	"ek-not-endorsed":              "high",
 	"ek-chain-invalid":             "high",

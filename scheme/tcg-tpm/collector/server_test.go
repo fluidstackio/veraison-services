@@ -34,7 +34,7 @@ import (
 
 // --- CA / cert helpers ---
 
-func mkCA(t *testing.T, cn string) (*x509.Certificate, *ecdsa.PrivateKey) {
+func mkCA(t testing.TB, cn string) (*x509.Certificate, *ecdsa.PrivateKey) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -60,7 +60,7 @@ func mkCA(t *testing.T, cn string) (*x509.Certificate, *ecdsa.PrivateKey) {
 	return cert, key
 }
 
-func mkServerCert(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey) tls.Certificate {
+func mkServerCert(t testing.TB, ca *x509.Certificate, caKey *ecdsa.PrivateKey) tls.Certificate {
 	t.Helper()
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{
@@ -80,14 +80,14 @@ func mkServerCert(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey) t
 }
 
 // mkClientCert signs a client cert carrying a node-id SAN (a bootstrap credential).
-func mkClientCert(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, nodeID string) tls.Certificate {
+func mkClientCert(t testing.TB, ca *x509.Certificate, caKey *ecdsa.PrivateKey, nodeID string) tls.Certificate {
 	return mkClientCertEK(t, ca, caKey, nodeID, "")
 }
 
 // mkClientCertEK mints a client cert with the node-id SAN and, when ekSHA is
 // set, the ek-sha256 SAN (an EK-bound bootstrap credential, or an enrolled
 // credential). Empty ekSHA is the legacy unbound bootstrap form.
-func mkClientCertEK(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, nodeID, ekSHA string) tls.Certificate {
+func mkClientCertEK(t testing.TB, ca *x509.Certificate, caKey *ecdsa.PrivateKey, nodeID, ekSHA string) tls.Certificate {
 	t.Helper()
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	var sans []*url.URL
@@ -116,7 +116,7 @@ func mkClientCertEK(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey,
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
-func mkEKCert(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey) string {
+func mkEKCert(t testing.TB, ca *x509.Certificate, caKey *ecdsa.PrivateKey) string {
 	t.Helper()
 	ekKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -136,7 +136,7 @@ func mkEKCert(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey) strin
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 }
 
-func mkAK(t *testing.T) (pubPEM, nameB64 string) {
+func mkAK(t testing.TB) (pubPEM, nameB64 string) {
 	t.Helper()
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	der, _ := x509.MarshalPKIXPublicKey(k.Public())
@@ -147,7 +147,7 @@ func mkAK(t *testing.T) (pubPEM, nameB64 string) {
 	return pubPEM, base64.StdEncoding.EncodeToString(name)
 }
 
-func mkCSR(t *testing.T) string {
+func mkCSR(t testing.TB) string {
 	t.Helper()
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "device"}}, k)
@@ -159,7 +159,7 @@ func mkCSR(t *testing.T) string {
 
 // --- fake Veraison ---
 
-func fakeVeraison(t *testing.T) *httptest.Server {
+func fakeVeraison(t testing.TB) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/challenge-response/v1/newSession", func(w http.ResponseWriter, r *http.Request) {
@@ -191,7 +191,7 @@ type testEnv struct {
 	rec          *events.Recorder
 }
 
-func setup(t *testing.T) *testEnv {
+func setup(t testing.TB) *testEnv {
 	t.Helper()
 	bootstrapCA, bootstrapKey := mkCA(t, "bootstrap")
 	enrollCA, enrollKey := mkCA(t, "enrollment")
@@ -203,6 +203,7 @@ func setup(t *testing.T) *testEnv {
 	fv := fakeVeraison(t)
 	rec, _ := events.NewRecorder("", 100)
 	endorsements, _ := newEndorsementStore("")
+	creds, _ := newOnboardStore("")
 
 	enrollPool := x509.NewCertPool()
 	enrollPool.AddCert(enrollCA)
@@ -212,21 +213,24 @@ func setup(t *testing.T) *testEnv {
 	stPool.AddCert(stCA)
 
 	c := &collector{
-		enrollmentCA:  enrollCA,
-		enrollmentKey: enrollKey,
-		bootstrapPool: bootstrapPool,
-		enrollPool:    enrollPool,
-		stCAPool:      stPool,
-		certValidity:  time.Hour,
-		enrollTTL:     time.Minute,
-		attestTTL:     time.Minute,
-		reg:           reg,
-		regPath:       filepath.Join(t.TempDir(), "pins.json"),
-		verifier:      admission.NewVerifier(reg, nil),
-		veraison:      &veraisonClient{http: fv.Client(), base: fv.URL},
-		events:        rec,
-		endorsements:  endorsements,
+		enrollmentCA:    enrollCA,
+		enrollmentKey:   enrollKey,
+		bootstrapPool:   bootstrapPool,
+		enrollPool:      enrollPool,
+		stCAPool:        stPool,
+		certValidity:    time.Hour,
+		requireAKPublic: true,
+		enrollTTL:       time.Minute,
+		attestTTL:       time.Minute,
+		reg:             reg,
+		regPath:         filepath.Join(t.TempDir(), "pins.json"),
+		veraison:        &veraisonClient{http: fv.Client(), base: fv.URL},
+		events:          rec,
+		endorsements:    endorsements,
+		creds:           creds,
 	}
+
+	c.verifier = admission.NewVerifier(reg, func(d admission.Detection) { c.recordDetection(d) })
 
 	srv := httptest.NewUnstartedServer(c.handler())
 	clientCAs := x509.NewCertPool()
@@ -250,7 +254,7 @@ func (e *testEnv) client(cert tls.Certificate) *http.Client {
 
 // enrollPinnedDevice mints and pins an enrollment-tier client cert directly, so the
 // attest/renew tests have an enrolled device without the TPM-bound activate step.
-func (e *testEnv) enrollPinnedDevice(t *testing.T, nodeID string) tls.Certificate {
+func (e *testEnv) enrollPinnedDevice(t testing.TB, nodeID string) tls.Certificate {
 	t.Helper()
 	ekKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	ic, err := admission.IssueClientCert(admission.IssueParams{
@@ -273,7 +277,16 @@ func (e *testEnv) enrollPinnedDevice(t *testing.T, nodeID string) tls.Certificat
 	return cert
 }
 
-func decode[T any](t *testing.T, resp *http.Response) T {
+// load reads a pending entry without taking it, as the TPM-side test of a
+// challenge needs its secret.
+func (t *ttlMap[T]) load(id string) (T, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.m[id]
+	return e.v, ok
+}
+
+func decode[T any](t testing.TB, resp *http.Response) T {
 	t.Helper()
 	var v T
 	body, _ := io.ReadAll(resp.Body)
@@ -289,9 +302,9 @@ func decode[T any](t *testing.T, resp *http.Response) T {
 func TestEnrollEK_IssuesChallenge(t *testing.T) {
 	e := setup(t)
 	boot := mkClientCert(t, e.bootstrapCA, e.bootstrapKey, "og-1")
-	akPEM, akName := mkAK(t)
+	akPEM, akName, akPublic := mkAKReq(t)
 	body, _ := json.Marshal(wire.EnrollEKRequest{
-		EKCertPEM: mkEKCert(t, e.stCA, e.stKey), AKPubPEM: akPEM, AKNameB64: akName,
+		EKCertPEM: mkEKCert(t, e.stCA, e.stKey), AKPubPEM: akPEM, AKNameB64: akName, AKPublicB64: akPublic,
 	})
 
 	resp, err := e.client(boot).Post(e.srv.URL+wire.PathEnrollEK, "application/json", bytes.NewReader(body))
@@ -310,10 +323,10 @@ func TestEnrollEK_IssuesChallenge(t *testing.T) {
 func TestEnrollEK_RejectsUnchainedEK(t *testing.T) {
 	e := setup(t)
 	boot := mkClientCert(t, e.bootstrapCA, e.bootstrapKey, "og-2")
-	akPEM, akName := mkAK(t)
+	akPEM, akName, akPublic := mkAKReq(t)
 	// EK signed by the bootstrap CA, which is not the ST TPM CA.
 	body, _ := json.Marshal(wire.EnrollEKRequest{
-		EKCertPEM: mkEKCert(t, e.bootstrapCA, e.bootstrapKey), AKPubPEM: akPEM, AKNameB64: akName,
+		EKCertPEM: mkEKCert(t, e.bootstrapCA, e.bootstrapKey), AKPubPEM: akPEM, AKNameB64: akName, AKPublicB64: akPublic,
 	})
 
 	resp, err := e.client(boot).Post(e.srv.URL+wire.PathEnrollEK, "application/json", bytes.NewReader(body))
@@ -334,8 +347,8 @@ func TestEnrollActivate_WrongSecretFails(t *testing.T) {
 	boot := mkClientCert(t, e.bootstrapCA, e.bootstrapKey, "og-3")
 	client := e.client(boot)
 
-	akPEM, akName := mkAK(t)
-	ekBody, _ := json.Marshal(wire.EnrollEKRequest{EKCertPEM: mkEKCert(t, e.stCA, e.stKey), AKPubPEM: akPEM, AKNameB64: akName})
+	akPEM, akName, akPublic := mkAKReq(t)
+	ekBody, _ := json.Marshal(wire.EnrollEKRequest{EKCertPEM: mkEKCert(t, e.stCA, e.stKey), AKPubPEM: akPEM, AKNameB64: akName, AKPublicB64: akPublic})
 	resp, err := client.Post(e.srv.URL+wire.PathEnrollEK, "application/json", bytes.NewReader(ekBody))
 	if err != nil {
 		t.Fatal(err)

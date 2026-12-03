@@ -8,7 +8,6 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -27,38 +26,34 @@ import (
 // credential it just earned, and verifies the hash before installing. The
 // collector never pushes: devices dial out, the collector only answers.
 
-// attestorBuild is one shipped binary, hashed once at startup.
+// attestorBuild is one shipped binary, read and hashed once at startup. Offers,
+// downloads and bundles all serve these bytes, so what a device is told to
+// expect is what it receives even if the file on disk changes.
 type attestorBuild struct {
-	path   string
+	data   []byte
 	sha256 string
 	size   int64
 }
 
-// loadAttestorBuilds hashes each --attestor-bin so offers and downloads agree.
+// loadAttestorBuilds reads and hashes each --attestor-bin.
 func loadAttestorBuilds(bins map[string]string) (map[string]attestorBuild, error) {
 	out := map[string]attestorBuild{}
 	for arch, path := range bins {
-		f, err := os.Open(path)
+		data, err := os.ReadFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("--attestor-bin %s: %w", arch, err)
 		}
-		h := sha256.New()
-		n, err := io.Copy(h, f)
-		f.Close()
-		if err != nil {
-			return nil, fmt.Errorf("--attestor-bin %s: %w", arch, err)
-		}
-		if n == 0 {
+		if len(data) == 0 {
 			return nil, fmt.Errorf("--attestor-bin %s: %s is empty", arch, path)
 		}
-		out[arch] = attestorBuild{path: path, sha256: hex.EncodeToString(h.Sum(nil)), size: n}
+		sum := sha256.Sum256(data)
+		out[arch] = attestorBuild{data: data, sha256: hex.EncodeToString(sum[:]), size: int64(len(data))}
 	}
 	return out, nil
 }
 
-// attestorOffer builds the offer for a device that reported info (nil if it
-// reported nothing and we still have a build: then an update is required, since
-// a device that cannot say what it runs should get the known-good build).
+// attestorOffer builds the offer for a device that reported info. An update is
+// required when the device runs something else, or cannot say what it runs.
 func (c *collector) attestorOffer(nodeID string, info *wire.AttestorInfo) *wire.AttestorOffer {
 	if len(c.attestors) == 0 {
 		return nil
@@ -71,11 +66,11 @@ func (c *collector) attestorOffer(nodeID string, info *wire.AttestorInfo) *wire.
 	if !ok {
 		return nil
 	}
-	required := info == nil || info.SHA256 == "" || info.SHA256 != b.sha256
+	required := info == nil || info.SHA256 != b.sha256
 	if required {
-		have := "none"
+		have := "nothing reported"
 		if info != nil {
-			have = info.Version + "/" + info.Arch + " " + short(info.SHA256)
+			have = fmt.Sprintf("%q/%q %q", info.Version, info.Arch, short(info.SHA256))
 		}
 		log.Printf("attestor: %s runs %s; offering %s/%s %s", nodeID, have, wire.AttestorVersion, arch, short(b.sha256))
 	}
@@ -85,16 +80,9 @@ func (c *collector) attestorOffer(nodeID string, info *wire.AttestorInfo) *wire.
 	}
 }
 
-func short(s string) string {
-	if len(s) > 12 {
-		return s[:12]
-	}
-	return s
-}
-
-// handleAttestBinary streams the build for ?arch= to an enrolled device.
+// handleAttestBinary sends the build for ?arch= to an enrolled device.
 func (c *collector) handleAttestBinary(w http.ResponseWriter, r *http.Request, leaf *x509.Certificate) {
-	nodeID, _ := admission.NodeIDFromCert(leaf)
+	nodeID, _ := admission.NodeIDFromCert(leaf) // attestOnly verified it
 	arch := r.URL.Query().Get(wire.QueryArch)
 	if arch == "" {
 		arch = "arm64"
@@ -104,19 +92,13 @@ func (c *collector) handleAttestBinary(w http.ResponseWriter, r *http.Request, l
 		writeErr(w, http.StatusNotFound, nil, fmt.Sprintf("no attestor build for arch %q on this collector", arch))
 		return
 	}
-	f, err := os.Open(b.path)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, nil, "attestor build unavailable")
-		return
-	}
-	defer f.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(b.size, 10))
 	w.Header().Set("X-Attestor-Version", wire.AttestorVersion)
 	w.Header().Set("X-Attestor-SHA256", b.sha256)
 	w.Header().Set("Content-Disposition", `attachment; filename="fs-tpm-attestor"`)
 	w.WriteHeader(http.StatusOK)
-	if _, err := io.Copy(w, f); err != nil {
+	if _, err := w.Write(b.data); err != nil {
 		log.Printf("attestor: delivering to %s: %v", nodeID, err)
 		return
 	}

@@ -51,7 +51,7 @@ func MTLSHTTPClient(certPath, keyPath, caPath, serverPin string) (*http.Client, 
 	if err != nil {
 		return nil, fmt.Errorf("loading client credential: %w", err)
 	}
-	tc := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+	tc := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
 
 	if serverPin != "" {
 		pin := strings.ToLower(strings.TrimSpace(serverPin))

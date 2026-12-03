@@ -34,7 +34,7 @@ func newProvClient(certPath, keyPath, caPath, serverPin, base string) (*provClie
 	if err != nil {
 		return nil, fmt.Errorf("loading provisioning client credential: %w", err)
 	}
-	tc := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+	tc := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
 
 	if serverPin != "" {
 		pin := strings.ToLower(strings.TrimSpace(serverPin))

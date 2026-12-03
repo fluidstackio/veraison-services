@@ -109,7 +109,7 @@ func newCollectorStub(t *testing.T, clientPool *x509.CertPool) *collectorStub {
 		_, _ = w.Write(c.bundle)
 	})
 	c.srv = httptest.NewUnstartedServer(mux)
-	c.srv.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: clientPool, MinVersion: tls.VersionTLS12}
+	c.srv.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: clientPool, MinVersion: tls.VersionTLS13}
 	c.srv.StartTLS()
 	t.Cleanup(c.srv.Close)
 	return c

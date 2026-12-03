@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -78,25 +79,26 @@ func newEndorsementStore(path string) (*endorsementStore, error) {
 	return s, nil
 }
 
-// put records a device's latest EAR. ear is the signed EAR exactly as Veraison
-// returned it; if it is not itself JSON (e.g. a bare JWT) it is wrapped as a JSON
-// string so the record stays well-formed, the same guard handleAttestEvidence
-// applies to the device response. A persistence failure is logged, not returned,
-// so recording never fails the device's attestation.
-func (s *endorsementStore) put(nodeID, tier, platform string, at time.Time, ear []byte) {
+// put records a device's latest EAR and returns the record. ear is the signed
+// EAR exactly as Veraison returned it; if it is not itself JSON (e.g. a bare
+// JWT) it is wrapped as a JSON string so the record stays well-formed. A
+// persistence failure is logged, not returned, so recording never fails the
+// device's attestation.
+func (s *endorsementStore) put(nodeID, tier, platform string, at time.Time, ear []byte) endorsementRecord {
 	raw := json.RawMessage(ear)
 	if !json.Valid(ear) {
-		raw, _ = json.Marshal(string(ear))
+		raw, _ = json.Marshal(string(ear)) // a string always marshals
 	}
 	rec := endorsementRecord{NodeID: nodeID, Tier: tier, Platform: platform, At: at.UTC(), EAR: raw}
 
+	// Hold the lock through the write, so concurrent puts persist in order.
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.m[nodeID] = rec
-	s.mu.Unlock()
-
-	if err := s.save(); err != nil {
+	if err := s.saveLocked(); err != nil {
 		log.Printf("endorsement store: saving: %v", err)
 	}
+	return rec
 }
 
 // get returns the stored record for a device, if one exists.
@@ -119,24 +121,46 @@ func (s *endorsementStore) list() []endorsementSummary {
 	return out
 }
 
-// save writes the store to disk atomically (0600). A no-op when persistence is off.
-func (s *endorsementStore) save() error {
+// saveLocked writes the store to disk atomically (0600). Caller holds mu. A
+// no-op when persistence is off.
+func (s *endorsementStore) saveLocked() error {
 	if s.path == "" {
 		return nil
 	}
-	s.mu.RLock()
 	data, err := json.MarshalIndent(struct {
 		Devices map[string]endorsementRecord `json:"devices"`
 	}{s.m}, "", "  ")
-	s.mu.RUnlock()
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+	return writeFileAtomic(s.path, append(data, '\n'))
+}
+
+// writeFileAtomic replaces path with data (0600) so that a reader or a crash
+// sees either the old file or the new one: write a unique temp file in the same
+// directory, fsync it, then rename it over path.
+func writeFileAtomic(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	defer os.Remove(f.Name()) // no-op once renamed
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // servicesHandler is the services-facing API, served on its own listener (see

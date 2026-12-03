@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -63,16 +64,18 @@ func MintBootstrap(p BootstrapParams) (*Bootstrap, error) {
 		return nil, fmt.Errorf("validity must be positive")
 	}
 	var sans []*url.URL
-	if p.EKSHA256 != "" {
+	ek := strings.ToLower(strings.TrimSpace(p.EKSHA256))
+	switch {
+	case ek != "":
 		if p.Validity > MaxBoundBootstrapValidity {
 			return nil, fmt.Errorf("an EK-bound bootstrap credential may live at most %s, got %s",
 				MaxBoundBootstrapValidity, p.Validity)
 		}
 		var err error
-		if sans, err = ClientSANs(p.NodeID, p.EKSHA256); err != nil {
+		if sans, err = ClientSANs(p.NodeID, ek); err != nil {
 			return nil, err
 		}
-	} else {
+	default:
 		nodeURI, err := url.Parse(URNNodeID + p.NodeID)
 		if err != nil {
 			return nil, fmt.Errorf("building node-id SAN: %w", err)
@@ -121,10 +124,12 @@ func MintBootstrap(p BootstrapParams) (*Bootstrap, error) {
 }
 
 // BootstrapEKSHA256 returns the EK fingerprint a bootstrap credential is bound
-// to, or "" for an unbound (legacy) credential.
+// to, or "" for an unbound (legacy) credential. Any ek-sha256 SAN, even an
+// empty or malformed one, makes the credential bound, so a bad binding is an
+// error rather than a silent fallback to the bearer form.
 func BootstrapEKSHA256(cert *x509.Certificate) (string, error) {
 	for _, u := range cert.URIs {
-		if len(u.String()) > len(URNEKSHA256) && u.String()[:len(URNEKSHA256)] == URNEKSHA256 {
+		if strings.HasPrefix(u.String(), URNEKSHA256) {
 			return EKSHA256FromCert(cert)
 		}
 	}

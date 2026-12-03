@@ -17,6 +17,7 @@
 package credactivation
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/rand"
 	"crypto/subtle"
@@ -102,4 +103,45 @@ func akNameToHashValue(akName []byte) (*tpm2.HashValue, error) {
 		return nil, fmt.Errorf("ak name digest is %d bytes, want %d for %v", len(digest), h.Size(), alg)
 	}
 	return &tpm2.HashValue{Alg: alg, Value: digest}, nil
+}
+
+// akAttributes are the object attributes an AK must carry: a restricted signing
+// key, created inside the TPM and unable to leave it. A restricted key signs only
+// TPM-generated data (quotes), never a digest the caller supplies.
+const akAttributes = tpm2.FlagFixedTPM | tpm2.FlagFixedParent | tpm2.FlagSensitiveDataOrigin |
+	tpm2.FlagRestricted | tpm2.FlagSign
+
+// AKPublic returns the key in an AK's TPM public area once it has checked that
+// akName is the name of that public area and that the object is a restricted,
+// non-exportable signing key. public is TPMT_PUBLIC, or TPM2B_PUBLIC (the size-
+// prefixed form tpm2_readpublic -f tss writes).
+//
+// This is what ties the AK the device reports to the one credential activation
+// proves: Make binds the challenge to akName only, so without this check a
+// device could pass activation with a genuine AK's name while submitting some
+// other key as its AK.
+func AKPublic(public, akName []byte) (crypto.PublicKey, error) {
+	if len(public) >= 2 && int(binary.BigEndian.Uint16(public)) == len(public)-2 {
+		public = public[2:]
+	}
+	pub, err := tpm2.DecodePublic(public)
+	if err != nil {
+		return nil, fmt.Errorf("ak public area: %w", err)
+	}
+	// The name is the nameAlg digest of the public area exactly as given, so it
+	// matches only the bytes the TPM holds (trailing data included).
+	h, err := pub.NameAlg.Hash()
+	if err != nil {
+		return nil, fmt.Errorf("ak public area has an unknown name algorithm 0x%04x: %w", uint16(pub.NameAlg), err)
+	}
+	d := h.New()
+	d.Write(public)
+	name := binary.BigEndian.AppendUint16(nil, uint16(pub.NameAlg))
+	if name = d.Sum(name); !bytes.Equal(name, akName) {
+		return nil, fmt.Errorf("ak name does not match the ak public area")
+	}
+	if pub.Attributes&akAttributes != akAttributes || pub.Attributes&tpm2.FlagDecrypt != 0 {
+		return nil, fmt.Errorf("ak is not a restricted, TPM-resident signing key (attributes 0x%08x)", uint32(pub.Attributes))
+	}
+	return pub.Key()
 }

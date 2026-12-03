@@ -369,7 +369,7 @@ func serverTLS(dir string, certs device.Certs, clientCA string) (*tls.Config, er
 		return nil, fmt.Errorf("IDevID key pair: %w", err)
 	}
 	cfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
+		MinVersion: tls.VersionTLS13,
 		ClientAuth: tls.RequestClientCert,
 		// Re-read on each handshake so an enrollment that just installed the
 		// oIDevID is presented without a restart.

@@ -61,8 +61,8 @@ func ClientSANs(nodeID, ekSHA256 string) ([]*url.URL, error) {
 	if nodeID == "" {
 		return nil, fmt.Errorf("node id is empty")
 	}
-	if _, err := hex.DecodeString(ekSHA256); err != nil || len(ekSHA256) != 64 {
-		return nil, fmt.Errorf("ek-sha256 must be 64 hex chars")
+	if !IsSHA256Hex(ekSHA256) {
+		return nil, fmt.Errorf("ek-sha256 must be 64 lowercase hex chars")
 	}
 	nu, err := url.Parse(URNNodeID + nodeID)
 	if err != nil {
@@ -86,26 +86,42 @@ func EKSHA256FromCert(cert *x509.Certificate) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := hex.DecodeString(v); err != nil || len(v) != 64 {
-		return "", fmt.Errorf("ek-sha256 SAN is not 64 hex chars")
+	if !IsSHA256Hex(v) {
+		return "", fmt.Errorf("ek-sha256 SAN is not 64 lowercase hex chars")
 	}
 	return v, nil
 }
 
+// IsSHA256Hex reports whether s is a SHA-256 fingerprint in the canonical form
+// used throughout: 64 lowercase hex characters.
+func IsSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// extractURN returns the value of the one SAN starting with prefix. Zero or
+// several such SANs, or an empty value, is an error.
 func extractURN(cert *x509.Certificate, prefix, what string) (string, error) {
-	var found string
+	var found []string
 	for _, u := range cert.URIs {
-		s := u.String()
-		if !strings.HasPrefix(s, prefix) {
-			continue
+		if s := u.String(); strings.HasPrefix(s, prefix) {
+			found = append(found, strings.TrimPrefix(s, prefix))
 		}
-		if found != "" {
-			return "", fmt.Errorf("certificate carries more than one %s SAN", what)
-		}
-		found = strings.TrimPrefix(s, prefix)
 	}
-	if found == "" {
+	switch {
+	case len(found) == 0:
 		return "", fmt.Errorf("certificate carries no %s SAN (%s...)", what, prefix)
+	case len(found) > 1:
+		return "", fmt.Errorf("certificate carries more than one %s SAN", what)
+	case found[0] == "":
+		return "", fmt.Errorf("certificate carries an empty %s SAN", what)
 	}
-	return found, nil
+	return found[0], nil
 }

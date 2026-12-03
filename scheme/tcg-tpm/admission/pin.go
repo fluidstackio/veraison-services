@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -57,12 +58,20 @@ func LoadRegistry(path string) (*Registry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading pin registry: %w", err)
 	}
-	r := NewRegistry()
-	if err := json.Unmarshal(data, r); err != nil {
+	var on struct {
+		Devices map[string]Entry `json:"devices"`
+	}
+	if err := json.Unmarshal(data, &on); err != nil {
 		return nil, fmt.Errorf("parsing pin registry: %w", err)
 	}
-	if r.Devices == nil {
-		r.Devices = map[string]Entry{}
+	r := NewRegistry()
+	for id, e := range on.Devices {
+		if e.NodeID != id {
+			return nil, fmt.Errorf("pin registry: entry %q is keyed as %q", e.NodeID, id)
+		}
+		if err := r.Upsert(e); err != nil {
+			return nil, fmt.Errorf("pin registry: %q: %w", id, err)
+		}
 	}
 	return r, nil
 }
@@ -79,24 +88,47 @@ func (r *Registry) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+	return writeFileAtomic(path, append(data, '\n'))
+}
+
+// writeFileAtomic replaces path with data (0600) so that a reader or a crash
+// sees either the old file or the new one, never a torn mix: write a unique
+// temp file in the same directory, fsync it, then rename over path.
+func writeFileAtomic(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(f.Name()) // no-op once renamed
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // Upsert records or replaces the pin for a device.
 func (r *Registry) Upsert(e Entry) error {
-	if e.NodeID == "" {
-		return fmt.Errorf("entry has no node id")
-	}
-	if len(e.ClientCertSHA256) != 64 || len(e.EKSHA256) != 64 {
-		return fmt.Errorf("entry fingerprints must be 64 hex chars")
-	}
-	e.NodeID = strings.TrimSpace(e.NodeID)
 	e.ClientCertSHA256 = strings.ToLower(e.ClientCertSHA256)
 	e.EKSHA256 = strings.ToLower(e.EKSHA256)
+	// No normalisation of the id: "og-1 " must not overwrite the pin of "og-1".
+	if e.NodeID == "" || e.NodeID != strings.TrimSpace(e.NodeID) {
+		return fmt.Errorf("entry node id %q is empty or padded", e.NodeID)
+	}
+	if !IsSHA256Hex(e.ClientCertSHA256) || !IsSHA256Hex(e.EKSHA256) {
+		return fmt.Errorf("entry fingerprints must be 64 hex chars")
+	}
 	if e.EnrolledAt == "" {
 		e.EnrolledAt = time.Now().UTC().Format(time.RFC3339)
 	}
@@ -114,7 +146,7 @@ func (r *Registry) Upsert(e Entry) error {
 func (r *Registry) ByNodeID(nodeID string) (Entry, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	e, ok := r.Devices[strings.TrimSpace(nodeID)]
+	e, ok := r.Devices[nodeID]
 	return e, ok
 }
 

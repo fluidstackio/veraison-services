@@ -24,7 +24,7 @@ func serveTLS(t *testing.T, f *fakeSwitch, serverCert tls.Certificate) string {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
-		Certificates: []tls.Certificate{serverCert}, MinVersion: tls.VersionTLS12,
+		Certificates: []tls.Certificate{serverCert}, MinVersion: tls.VersionTLS13,
 	})))
 	pb.RegisterTpmEnrollzServiceServer(srv, f)
 	go func() { _ = srv.Serve(lis) }()

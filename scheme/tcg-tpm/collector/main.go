@@ -23,11 +23,13 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/veraison/services/scheme/tcg-tpm/admission"
 	"github.com/veraison/services/scheme/tcg-tpm/events"
@@ -70,6 +72,11 @@ func run() error {
 
 	enrollPool := x509.NewCertPool()
 	enrollPool.AddCert(enrollCA)
+	// The tiers are told apart by CA alone, so an enrollment CA the bootstrap
+	// pool also trusts would let an enrolled credential open enrolment.
+	if _, err := enrollCA.Verify(x509.VerifyOptions{Roots: bootstrapPool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err == nil {
+		return fmt.Errorf("--bootstrap-ca-cert must not contain or chain the enrollment CA")
+	}
 
 	allow, err := loadAllowlist(f.ekAllowlist)
 	if err != nil {
@@ -132,7 +139,15 @@ func run() error {
 		return err
 	}
 	if len(attestors) > 0 {
-		log.Printf("attestor builds (%s) for delivery at enrolment: %v", wireAttestorVersion(), archList(f.attestorBins))
+		log.Printf("attestor builds (%s) for delivery at enrolment: %v", wire.AttestorVersion, archList(attestors))
+	}
+
+	creds, err := newOnboardStore(f.onboardFile)
+	if err != nil {
+		return err
+	}
+	if f.onboardFile == "" {
+		log.Printf("WARNING: --onboard-file not set; single use of EK-bound bootstrap credentials does not survive a restart")
 	}
 
 	var onboard *onboardConfig
@@ -145,10 +160,6 @@ func run() error {
 		if err != nil {
 			return fmt.Errorf("bootstrap CA key: %w", err)
 		}
-		store, err := newOnboardStore(f.onboardFile)
-		if err != nil {
-			return err
-		}
 		for _, rel := range []string{"first-boot.sh", "templates/fs-attestor.conf.in"} {
 			if _, err := os.Stat(filepath.Join(f.packagingDir, rel)); err != nil {
 				return fmt.Errorf("--packaging-dir: %w", err)
@@ -159,18 +170,17 @@ func run() error {
 			return err
 		}
 		onboard = &onboardConfig{
-			caCert: bootCA, caKey: bootKey, store: store, publicURL: f.publicURL,
-			serverPin: admission.SPKISHA256(leaf), attestorBins: f.attestorBins,
+			caCert: bootCA, caKey: bootKey, publicURL: f.publicURL, serverPin: admission.SPKISHA256(leaf),
 			packagingDir: f.packagingDir, defaultTTL: f.onboardDefaultTTL, maxTTL: f.onboardMaxTTL,
 		}
 		log.Printf("onboarding API enabled: bundles dial %s (server pin %s…), attestor builds: %v",
-			f.publicURL, onboard.serverPin[:12], archList(f.attestorBins))
-		if f.onboardFile == "" {
-			log.Printf("WARNING: --onboard-file not set; single-use tracking of bootstrap credentials is lost on restart")
-		}
+			f.publicURL, short(onboard.serverPin), archList(attestors))
 	}
 	if !f.requireBoundBootstrap {
 		log.Printf("WARNING: --require-bound-bootstrap not set; unbound (legacy) bootstrap credentials are accepted")
+	}
+	if !f.requireAKPublic {
+		log.Printf("WARNING: --require-ak-public=false; an enrolment without the AK public area is accepted, so the AK name is not checked against the AK (lab only)")
 	}
 
 	c := &collector{
@@ -192,10 +202,12 @@ func run() error {
 		servicesPool:  servicesPool,
 		logDir:        f.enrollLogDir,
 		anchorReplace: f.anchorReplace,
+		creds:         creds,
 		onboard:       onboard,
 		attestors:     attestors,
 
 		requireBoundBootstrap: f.requireBoundBootstrap,
+		requireAKPublic:       f.requireAKPublic,
 	}
 	c.verifier = admission.NewVerifier(reg, func(d admission.Detection) {
 		log.Printf("DETECTION %s", d.Error())
@@ -210,30 +222,36 @@ func run() error {
 		return err
 	}
 
-	srv := &http.Server{
-		Addr:      f.listen,
-		Handler:   c.handler(),
-		TLSConfig: admission.ServerTLSConfigMultiCA(serverCert, clientCAs),
+	// Each listener runs until it fails; the first failure stops the collector.
+	errc := make(chan error, 2)
+	serve := func(name string, srv *http.Server) {
+		log.Printf("fs-tpm-collector %s listening on %s", name, srv.Addr)
+		errc <- fmt.Errorf("%s listener: %w", name, srv.ListenAndServeTLS("", ""))
 	}
-
-	// The services listener, if enabled, reuses the server identity but accepts only
-	// clients chaining to the services CA -- the device CAs are not in its pool.
+	go serve("device API", newServer(f.listen, c.handler(), admission.ServerTLSConfigMultiCA(serverCert, clientCAs)))
+	// The services listener reuses the server identity but accepts only clients
+	// chaining to the services CA; the device CAs are not in its pool.
 	if f.servicesListen != "" {
-		ssrv := &http.Server{
-			Addr:      f.servicesListen,
-			Handler:   c.servicesHandler(),
-			TLSConfig: admission.ServerTLSConfigMultiCA(serverCert, servicesPool),
-		}
-		log.Printf("fs-tpm-collector services API listening on %s", f.servicesListen)
-		go func() {
-			if err := ssrv.ListenAndServeTLS("", ""); err != nil {
-				log.Fatalf("services listener: %v", err)
-			}
-		}()
+		go serve("services API", newServer(f.servicesListen, c.servicesHandler(), admission.ServerTLSConfigMultiCA(serverCert, servicesPool)))
 	}
+	return <-errc
+}
 
-	log.Printf("fs-tpm-collector listening on %s (pins: %s)", f.listen, f.pinFile)
-	return srv.ListenAndServeTLS("", "")
+// newServer bounds every phase of a connection, so a client that trickles
+// headers or a body, or never reads the response, cannot hold it open. The
+// write timeout leaves room for an attestor download and the Veraison round
+// trips a handler waits on.
+func newServer(addr string, h http.Handler, tc *tls.Config) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		TLSConfig:         tc,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       time.Minute,
+		WriteTimeout:      5 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
+	}
 }
 
 func loadCert(path string) (*x509.Certificate, error) {
@@ -288,9 +306,9 @@ func addPoolCerts(pool *x509.CertPool, path string) error {
 	return nil
 }
 
-// loadAllowlist reads endorsed EK fingerprints, one lowercase hex sha-256 per line
-// (# comments and blanks ignored). An empty path returns nil: endorsement checking
-// off, for lab use.
+// loadAllowlist reads endorsed EK fingerprints, one hex sha-256 per line (#
+// comments and blank lines ignored). An empty path returns nil: endorsement
+// checking off, for lab use.
 func loadAllowlist(path string) (map[string]bool, error) {
 	if path == "" {
 		return nil, nil
@@ -301,16 +319,21 @@ func loadAllowlist(path string) (map[string]bool, error) {
 	}
 	defer fh.Close()
 
+	return parseAllowlist(fh)
+}
+
+func parseAllowlist(rd io.Reader) (map[string]bool, error) {
 	m := map[string]bool{}
-	sc := bufio.NewScanner(fh)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	sc := bufio.NewScanner(rd)
+	for n := 1; sc.Scan(); n++ {
+		line := strings.ToLower(strings.TrimSpace(sc.Text()))
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		m[strings.ToLower(line)] = true
+		if !admission.IsSHA256Hex(line) {
+			return nil, fmt.Errorf("line %d: not a 64-hex sha-256", n)
+		}
+		m[line] = true
 	}
 	return m, sc.Err()
 }
-
-func wireAttestorVersion() string { return wire.AttestorVersion }

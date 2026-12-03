@@ -153,10 +153,21 @@ func (b *Bundle) Encode() ([]byte, error) {
 	return cbor.Marshal(b)
 }
 
+// decMode refuses duplicate map keys, so no two readers of one bundle (the
+// collector checking node_id against the channel, the verifier appraising it)
+// can each take a different value for the same field.
+var decMode = func() cbor.DecMode {
+	dm, err := cbor.DecOptions{DupMapKey: cbor.DupMapKeyEnforcedAPF}.DecMode()
+	if err != nil {
+		panic(err)
+	}
+	return dm
+}()
+
 // DecodeBundle reads the wire representation and checks it is appraisable.
 func DecodeBundle(data []byte) (*Bundle, error) {
 	var b Bundle
-	if err := cbor.Unmarshal(data, &b); err != nil {
+	if err := decMode.Unmarshal(data, &b); err != nil {
 		return nil, fmt.Errorf("%w: decoding CBOR bundle: %v", ErrSchema, err)
 	}
 	if err := b.Validate(); err != nil {

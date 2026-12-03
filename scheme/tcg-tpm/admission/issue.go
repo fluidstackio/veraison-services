@@ -228,8 +228,11 @@ func signClient(nodeID string, subjectPub crypto.PublicKey, ekSHA256, akSHA256 s
 	if caCert == nil || caKey == nil {
 		return nil, nil, Entry{}, fmt.Errorf("enrollment CA cert and key are required")
 	}
-	if validity == 0 {
+	switch {
+	case validity == 0:
 		validity = 90 * 24 * time.Hour
+	case validity < 0:
+		return nil, nil, Entry{}, fmt.Errorf("validity must be positive")
 	}
 
 	sans, err := ClientSANs(nodeID, ekSHA256)

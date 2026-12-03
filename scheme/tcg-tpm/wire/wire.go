@@ -65,6 +65,11 @@ type EnrollEKRequest struct {
 	AKPubPEM string `json:"ak_pub_pem"`
 	// AKNameB64 is the AK's raw TPM name (alg||digest), standard base64.
 	AKNameB64 string `json:"ak_name_b64"`
+	// AKPublicB64 is the AK's TPM public area (TPM2B_PUBLIC or TPMT_PUBLIC),
+	// standard base64. The collector checks that AKNameB64 is its name, that it
+	// is a restricted TPM-resident signing key and that it holds AKPubPEM, which
+	// is what ties the offered AK to the one credential activation proves.
+	AKPublicB64 string `json:"ak_public_b64,omitempty"`
 	// Platform is the device-reported platform / firmware class
 	// (e.g. opengear-cm8100/25.11.2). Optional; informational, pinned at enrollment.
 	Platform string `json:"platform,omitempty"`
