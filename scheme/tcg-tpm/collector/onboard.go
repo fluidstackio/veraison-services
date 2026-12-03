@@ -8,7 +8,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +31,9 @@ import (
 
 // Onboarding: an operator (or foundry) asks the collector for everything a new
 // box needs to connect back -- the attestor binary, the first-boot runner, the
-// rendered config and a bootstrap credential -- as one downloadable bundle.
+// rendered config and a bootstrap credential -- as one downloadable bundle: a
+// tar for an Opengear-style box, or a self-extracting enroll-<node>.sh for a
+// Linux node.
 //
 // The credential is the part that matters. It is bound to the TPM EK the
 // operator says the box has (the ek-sha256 SAN), lives at most seven days, and
@@ -258,8 +263,9 @@ type onboardRequest struct {
 	Arch string `json:"arch,omitempty"`
 	// CollectorURL overrides --public-url for this bundle (a site-local name).
 	CollectorURL string `json:"collector_url,omitempty"`
-	// Format: "tar" (default) returns the bundle; "json" returns the pieces for
-	// an integrator that assembles its own overlay.
+	// Format: "tar" (default) returns the bundle; "script" returns the bundle
+	// as one self-extracting enroll-<node>.sh for a Linux node; "json" returns
+	// the pieces for an integrator that assembles its own overlay.
 	Format string `json:"format,omitempty"`
 }
 
@@ -336,12 +342,12 @@ func (c *collector) handleOnboard(w http.ResponseWriter, r *http.Request, leaf *
 	if format == "" {
 		format = "tar"
 	}
-	if format != "tar" && format != "json" {
-		writeErr(w, http.StatusBadRequest, nil, "format must be tar or json")
+	if format != "tar" && format != "script" && format != "json" {
+		writeErr(w, http.StatusBadRequest, nil, "format must be tar, script or json")
 		return
 	}
 	build, haveBuild := c.attestors[arch]
-	if format == "tar" && !haveBuild {
+	if format != "json" && !haveBuild {
 		writeErr(w, http.StatusBadRequest, nil, fmt.Sprintf("no attestor build for arch %q on this collector (have: %s)", arch, strings.Join(archList(c.attestors), ", ")))
 		return
 	}
@@ -368,13 +374,18 @@ func (c *collector) handleOnboard(w http.ResponseWriter, r *http.Request, leaf *
 	}
 	// Build the response before recording the credential, so a failure here
 	// does not supersede the node's previous credential for nothing.
-	var tgz []byte
-	if format == "tar" {
-		tgz, err = buildBundle(bundleInputs{
+	var body []byte
+	if format != "json" {
+		in := bundleInputs{
 			nodeID: req.NodeID, platform: req.Platform, collectorURL: collectorURL, serverPin: oc.serverPin,
 			ekSHA256: req.EKSHA256, notAfter: rec.NotAfter, fingerprint: bs.SHA256,
 			bootstrapCert: bs.CertPEM, bootstrapKey: bs.KeyPEM, attestor: build.data, packagingDir: oc.packagingDir,
-		})
+		}
+		if format == "script" {
+			body, err = buildScript(in)
+		} else {
+			body, err = buildBundle(in, "og-"+req.NodeID)
+		}
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, nil, fmt.Sprintf("building bundle: %v", err))
 			return
@@ -401,10 +412,15 @@ func (c *collector) handleOnboard(w http.ResponseWriter, r *http.Request, leaf *
 		})
 		return
 	}
-	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", `attachment; filename="og-`+req.NodeID+`.tar.gz"`)
+	if format == "script" {
+		w.Header().Set("Content-Type", "text/x-shellscript")
+		w.Header().Set("Content-Disposition", `attachment; filename="enroll-`+req.NodeID+`.sh"`)
+	} else {
+		w.Header().Set("Content-Type", "application/gzip")
+		w.Header().Set("Content-Disposition", `attachment; filename="og-`+req.NodeID+`.tar.gz"`)
+	}
 	w.WriteHeader(http.StatusCreated)
-	_, _ = w.Write(tgz)
+	_, _ = w.Write(body)
 }
 
 func archList[V any](m map[string]V) []string {
@@ -495,8 +511,8 @@ type bundleInputs struct {
 
 // buildBundle produces the same layout as packaging/package-device.sh, from the
 // same first-boot.sh and config template, so a bundle from the API and one from
-// the script are interchangeable on the device.
-func buildBundle(in bundleInputs) ([]byte, error) {
+// the script are interchangeable on the device. Every entry sits under dir.
+func buildBundle(in bundleInputs, dir string) ([]byte, error) {
 	firstBoot, err := os.ReadFile(filepath.Join(in.packagingDir, "first-boot.sh"))
 	if err != nil {
 		return nil, fmt.Errorf("packaging dir: %w", err)
@@ -525,7 +541,7 @@ func buildBundle(in bundleInputs) ([]byte, error) {
 On the device, as root:  ./first-boot.sh
 `, in.nodeID, in.ekSHA256, in.notAfter.Format(time.RFC3339), in.fingerprint, in.collectorURL, in.serverPin)
 
-	root := "og-" + in.nodeID + "/"
+	root := dir + "/"
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
@@ -570,4 +586,55 @@ func addTarFile(tw *tar.Writer, name string, mode int64, data []byte, mod time.T
 	}
 	_, err := tw.Write(data)
 	return err
+}
+
+// scriptHeaderFile is the POSIX sh header of format=script, in the packaging dir.
+const scriptHeaderFile = "enroll-header.sh.in"
+
+// buildScript produces enroll-<node>.sh: the header from the packaging dir
+// with the node's values and the payload's sha-256 and start offset rendered
+// in, followed by the bundle as a gzip tar rooted at <node>/. Every rendered
+// value has already been held to a charset that is inert in the header's
+// single-quoted assignments and comments.
+func buildScript(in bundleInputs) ([]byte, error) {
+	tmpl, err := os.ReadFile(filepath.Join(in.packagingDir, scriptHeaderFile))
+	if err != nil {
+		return nil, fmt.Errorf("packaging dir: %w", err)
+	}
+	tgz, err := buildBundle(in, in.nodeID)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(tgz)
+	vals := map[string]string{
+		"@NODE_ID@": in.nodeID, "@EK_SHA256@": in.ekSHA256, "@FINGERPRINT@": in.fingerprint,
+		"@NOT_AFTER@": in.notAfter.UTC().Format(time.RFC3339), "@COLLECTOR_URL@": in.collectorURL,
+		"@PAYLOAD_SHA256@": hex.EncodeToString(sum[:]),
+	}
+	render := func(start int) string {
+		h := string(tmpl)
+		for k, v := range vals {
+			h = strings.ReplaceAll(h, k, v)
+		}
+		return strings.ReplaceAll(h, "@PAYLOAD_START@", strconv.Itoa(start))
+	}
+	// The payload starts one byte past the header (tail -c +N counts from 1),
+	// and the header's length depends on the digits of that offset, so render
+	// until the two agree.
+	start := 1
+	header := render(start)
+	for i := 0; len(header)+1 != start; i++ {
+		if i == 4 {
+			return nil, fmt.Errorf("script header length does not settle")
+		}
+		start = len(header) + 1
+		header = render(start)
+	}
+	if placeholderRe.MatchString(header) {
+		return nil, fmt.Errorf("script header has unrendered placeholders")
+	}
+	if !strings.HasSuffix(header, "\n") {
+		return nil, fmt.Errorf("script header must end with a newline")
+	}
+	return append([]byte(header), tgz...), nil
 }

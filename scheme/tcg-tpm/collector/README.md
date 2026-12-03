@@ -167,6 +167,24 @@ restricted to characters that are inert there. Needs `--public-url`,
 defaults to `--onboard-default-validity` and is capped by
 `--onboard-max-validity` (at most 168h).
 
+The request body is `{"node_id", "ek_sha256", "platform", "arch", "validity",
+"collector_url", "format"}`. `arch` picks the `--attestor-bin` build (default
+`arm64`; Linux compute nodes take `amd64`). `format` is one of:
+
+- `tar` (default): `og-<node>.tar.gz`, the bundle for an Opengear-style box.
+- `script`: `enroll-<node>.sh`, the same bundle (rooted at `<node>/`) behind a
+  POSIX `sh` header (`packaging/enroll-header.sh.in`) that checks root, the TPM
+  device, tpm2-tools and the payload's sha-256, unpacks to
+  `<prefix>/<node>`, refuses an enrolled node unless `--force`, and runs
+  `first-boot.sh`. `--check` stops after `provision`, which compares the TPM's
+  EK with the credential's binding, so nothing is spent. `spdmprobe bundle`
+  (fsattest) asks for this format with the EK hash from Foundry. See
+  [`../docs/node-bundle-and-spire.md`](../docs/node-bundle-and-spire.md).
+- `json`: the credential and settings, for an integrator that builds its own.
+
+Every format records the credential before it is returned and sets
+`X-Onboard-Fingerprint` and `X-Onboard-Not-After`.
+
 ## Dashboard feed
 
 With `--events-file`, the collector appends every interaction (enrol, attest,

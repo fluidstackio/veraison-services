@@ -39,11 +39,21 @@ fs-tpm-attestor provision \
   --out-ak-pub  ./ak.pub --out-ak-name ./ak.name
 ```
 
-It runs, in order: `tpm2_createek` → `tpm2_evictcontrol` (EK → `--ek-ctx`) →
-`tpm2_flushcontext -t`; `tpm2_nvread` (or `tpm2_getekcertificate`) → validate
-and write the cert as PEM; `tpm2_createak` (which satisfies the EK's
-endorsement policy itself) → `tpm2_evictcontrol` (AK → `--ak-ctx`) →
-`tpm2_flushcontext -t`. It prints `ek_sha256=<hex>` on stdout for onboarding.
+It runs, in order: `tpm2_nvread` (or `tpm2_getekcertificate`) → validate the
+EK cert (NV padding after the DER is cut off); with `--bootstrap-cert`, require
+the cert's sha-256 or its public key's sha-256 to equal the credential's
+`ek-sha256` binding, before anything persistent changes; `tpm2_getcap
+handles-persistent`; for the EK, reuse the handle if it is occupied, otherwise
+`tpm2_createek` → `tpm2_evictcontrol` (EK → `--ek-ctx`) → `tpm2_flushcontext
+-t`, then `tpm2_readpublic` to require the persisted key to be the cert's; for
+the AK, reuse a restricted signing key already at `--ak-ctx`, otherwise
+`tpm2_createak` (which satisfies the EK's endorsement policy itself) →
+`tpm2_evictcontrol` (AK → `--ak-ctx`) → `tpm2_flushcontext -t`. A handle
+holding another key is an error naming the `tpm2_evictcontrol` that frees it.
+Re-running provision, or running it where the EK is already persisted (common
+on Linux nodes), is safe. It prints `ek_sha256=<hex>` (public key) and
+`ek_cert_sha256=<hex>` (certificate DER, Foundry's `ek_cert_hash`) on stdout
+for onboarding.
 The flags line up with `enroll`/`attest`, so provision then enrol with the same
 paths and handles:
 
@@ -144,6 +154,5 @@ fs-tpm-attestor quote --node-id og-cm8100-0001 --nonce "<base64>" --out -
   is revoked, re-run `enroll` — the hardware root of trust re-earns it unattended.
 - The quote is read-only on the TPM, so it shifts no PCR.
 - **Provision once.** `provision` persists the EK and AK at their handles; re-running
-  it fails at `tpm2_evictcontrol` if a handle is already occupied (the key is already
-  there). tpm2-tools flag spellings are the common forms and are confirmed per device
-  in the lab.
+  it reuses them. tpm2-tools flag spellings are the common forms (checked against
+  tpm2-tools 5.4 on swtpm) and are confirmed per device in the lab.

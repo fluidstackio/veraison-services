@@ -83,13 +83,18 @@ cd og-cm8100-0001
 ./first-boot.sh
 ```
 
-`first-boot.sh` sources `fs-attestor.conf` and runs, with the overlay's values:
+`first-boot.sh` (POSIX `sh`) sources `fs-attestor.conf` and runs, with the
+overlay's values:
 
-1. `fs-tpm-attestor provision ...` — TPM setup: persist the EK/AK handles
-   (`0x81010001` / `0x81010002`) and extract the EK cert to `ek/ek.crt`.
+1. `fs-tpm-attestor provision --bootstrap-cert ...` — TPM setup: check the EK
+   certificate against the EK the bootstrap credential is bound to, persist (or
+   reuse) the EK/AK handles (`0x81010001` / `0x81010002`) and extract the EK
+   cert to `ek/ek.crt`.
 2. `fs-tpm-attestor enroll ...` — present the bootstrap credential, prove the
    TPM by credential activation, and receive the per-device EK-bound client cert
    into `state/`.
+
+`./first-boot.sh --check` stops after step 1, without presenting the credential.
 
 After that the device attests routinely on its own (the client cert + key in
 `state/`), which `first-boot.sh` prints as the follow-up command. Re-running is
@@ -129,7 +134,11 @@ config, and no secret inside the artifact that ships to every device.
 ## Notes
 
 - The packager does not build Go or talk to the TPM; it only assembles files.
-  Validate the shell with `bash -n package-device.sh first-boot.sh`.
+  Validate the shell with `bash -n package-device.sh` and
+  `sh -n first-boot.sh enroll-header.sh.in`.
+- `enroll-header.sh.in` is the header of the collector's `format: "script"`
+  bundle (`enroll-<node>.sh` for Linux nodes); the collector renders it and
+  appends the bundle. `testdata/faketpm.sh` stands in for tpm2-tools in tests.
 - `provision` and its `--platform` flag are provided by the attestor
   (`../attestor`); this bundle drives them from `fs-attestor.conf`. If the
   attestor's provision flag surface differs, adjust the config/overlay — no
