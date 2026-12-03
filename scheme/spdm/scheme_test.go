@@ -233,6 +233,37 @@ func TestDecodeBundle_RejectsIncompleteAndUnknownSchema(t *testing.T) {
 	assert.ErrorIs(t, err, ErrSchema)
 }
 
+// The transport claims are reported as-is, so a record fsattest would refuse
+// must not reach them.
+func TestDecodeBundle_TransportTrustMustBeConsistent(t *testing.T) {
+	for _, tc := range []struct {
+		trust TransportTrust
+		ok    bool
+	}{
+		{TransportTrust{Mode: "insecure_skip_verify"}, true},
+		{TransportTrust{Mode: "ca_bundle", Verified: true}, true},
+		{TransportTrust{Mode: "system_roots", Verified: true}, true},
+		{TransportTrust{Mode: "pinned", Verified: true, ServerCertSHA256: "ab"}, true},
+		{TransportTrust{}, true},
+		{TransportTrust{Verified: true}, false},
+		{TransportTrust{Mode: "insecure_skip_verify", Verified: true}, false},
+		{TransportTrust{Mode: "ca_bundle"}, false},
+		{TransportTrust{Mode: "system_roots"}, false},
+		{TransportTrust{Mode: "pinned", Verified: true}, false},
+		{TransportTrust{Mode: "pinned", ServerCertSHA256: "ab"}, false},
+		{TransportTrust{Mode: "foo", Verified: true}, false},
+	} {
+		b := loadBundle(t, fixtureBound)
+		b.TransportTrust = tc.trust
+		_, err := decodeBundle(encode(t, b))
+		if tc.ok {
+			assert.NoError(t, err, "%+v", tc.trust)
+		} else {
+			assert.ErrorIs(t, err, ErrSchema, "%+v", tc.trust)
+		}
+	}
+}
+
 // Collected 2026-09-23 from wdl101-b300-mach1 through its iDRAC, one target per
 // component class.
 var hardwareCorpus = []struct {
