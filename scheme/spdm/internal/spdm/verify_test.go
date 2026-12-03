@@ -265,6 +265,17 @@ func TestVerify(t *testing.T) {
 		assert.ErrorAs(t, err, &unsupported)
 	})
 
+	// The Intel S3M sockets answer at 1.0, whose signed request carries no
+	// SlotIDParam; reconstruction must build the shorter request.
+	t.Run("an SPDM 1.0 response verifies", func(t *testing.T) {
+		nonce := zeroNonce()
+		blob := r.Build(t, spdmtest.Options{VersionByte: byte(V10), Nonce: nonce})
+
+		res, err := Verify(input(r, blob, nonce))
+		require.NoError(t, err)
+		assert.Equal(t, OutcomeVerified, res.Outcome, res.Reason)
+	})
+
 	t.Run("prior exchanges on the same context change the transcript", func(t *testing.T) {
 		nonce := zeroNonce()
 		prior := []spdmtest.Exchange{{Request: []byte("earlier-request"), Response: []byte("earlier-response")}}

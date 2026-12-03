@@ -171,12 +171,15 @@ func (o *Options) withDefaults() {
 }
 
 // GetMeasurementsRequest encodes the request half of an exchange.
+// SlotIDParam arrived in SPDM 1.1, so a signed 1.0 request ends at the nonce.
 func GetMeasurementsRequest(version byte, operation, slotID uint8, nonce []byte) []byte {
 	req := []byte{version, codeGetMeasurements, 0, operation}
 	if len(nonce) > 0 {
 		req[2] = attrSignature
 		req = append(req, nonce...)
-		req = append(req, slotID)
+		if version >= 0x11 {
+			req = append(req, slotID)
+		}
 	}
 	return req
 }
