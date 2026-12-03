@@ -64,6 +64,12 @@ type config struct {
 	tofuFile     string
 	force        bool
 	challengeTTL time.Duration
+
+	signingKey   string
+	signingCert  string
+	unsigned     bool
+	provUser     string
+	provPassword string
 }
 
 func parseConfig(args []string) (config, error) {
@@ -82,6 +88,11 @@ func parseConfig(args []string) (config, error) {
 	fs.StringVar(&c.tofuFile, "tofu-file", "tofu.json", "JSON record of which classes have been baselined")
 	fs.BoolVar(&c.force, "force", false, "re-baseline a class that already has golden PCRs (a firmware update; off by default)")
 	fs.DurationVar(&c.challengeTTL, "challenge-ttl", 2*time.Minute, "single-use baseline nonce lifetime")
+	fs.StringVar(&c.signingKey, "provision-signing-key", "", "PEM private key that signs golden-PCR CoRIMs (COSE_Sign1, application/rim+cose)")
+	fs.StringVar(&c.signingCert, "provision-signing-cert", "", "PEM certificate of --provision-signing-key, followed by any intermediates")
+	fs.BoolVar(&c.unsigned, "provision-unsigned", false, "post CoRIMs unsigned (application/rim+cbor); only a Veraison without require-signed-corim takes them")
+	fs.StringVar(&c.provUser, "provision-user", "", "HTTP basic-auth user for the provisioning service; omit for none")
+	fs.StringVar(&c.provPassword, "provision-password-file", "", "file holding the basic-auth password for --provision-user")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -98,6 +109,14 @@ func parseConfig(args []string) (config, error) {
 		return config{}, fmt.Errorf("--veraison-client-cert and --veraison-client-key are required")
 	case c.veraisonCA == "" && c.veraisonPin == "":
 		return config{}, fmt.Errorf("one of --veraison-ca or --veraison-pin is required")
+	case (c.signingKey == "") != (c.signingCert == ""):
+		return config{}, fmt.Errorf("--provision-signing-key and --provision-signing-cert go together")
+	case c.signingKey != "" && c.unsigned:
+		return config{}, fmt.Errorf("--provision-unsigned contradicts --provision-signing-key")
+	case c.signingKey == "" && !c.unsigned:
+		return config{}, fmt.Errorf("--provision-signing-key and --provision-signing-cert are required (or --provision-unsigned for a Veraison that takes unsigned CoRIMs)")
+	case (c.provUser == "") != (c.provPassword == ""):
+		return config{}, fmt.Errorf("--provision-user and --provision-password-file go together")
 	}
 	return c, nil
 }
@@ -139,6 +158,9 @@ func run(args []string) error {
 	}
 	prov, err := newProvClient(cfg.veraisonCert, cfg.veraisonKey, cfg.veraisonCA, cfg.veraisonPin, cfg.provisionURL)
 	if err != nil {
+		return err
+	}
+	if err := prov.configure(cfg); err != nil {
 		return err
 	}
 	tofu, err := loadTOFU(cfg.tofuFile)

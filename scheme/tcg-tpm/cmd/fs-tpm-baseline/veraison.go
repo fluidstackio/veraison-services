@@ -16,6 +16,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/veraison/services/scheme/tcg-tpm/corimsign"
 )
 
 const provSubmitPath = "/endorsement-provisioning/v1/submit"
@@ -27,6 +29,35 @@ const provSubmitPath = "/endorsement-provisioning/v1/submit"
 type provClient struct {
 	http *http.Client
 	url  string
+	// signer wraps each CoRIM in COSE_Sign1 (application/rim+cose).
+	signer *corimsign.Signer
+	// unsigned posts bare CoRIMs when there is no signer.
+	unsigned bool
+	// user and password are HTTP basic-auth credentials; empty user sends none.
+	user, password string
+}
+
+// configure sets the CoRIM signer, unsigned mode and basic auth from cfg.
+func (p *provClient) configure(cfg config) error {
+	p.unsigned = cfg.unsigned
+	if cfg.signingKey != "" {
+		s, err := corimsign.LoadFiles(cfg.signingKey, cfg.signingCert)
+		if err != nil {
+			return err
+		}
+		p.signer = s
+	}
+	if cfg.provUser != "" {
+		pw, err := os.ReadFile(cfg.provPassword)
+		if err != nil {
+			return fmt.Errorf("--provision-password-file: %w", err)
+		}
+		p.user, p.password = cfg.provUser, strings.TrimRight(string(pw), "\r\n")
+		if p.password == "" {
+			return fmt.Errorf("--provision-password-file is empty")
+		}
+	}
+	return nil
 }
 
 func newProvClient(certPath, keyPath, caPath, serverPin, base string) (*provClient, error) {
@@ -71,21 +102,35 @@ func newProvClient(certPath, keyPath, caPath, serverPin, base string) (*provClie
 	}, nil
 }
 
-// submit POSTs an unsigned CoRIM and reports whether provisioning succeeded,
-// treating a non-2xx response, or a 2xx whose status is not success, as failure so
-// a baseline fails closed when the golden values did not land.
+// submit signs a CoRIM (or, with unsigned set, posts it bare) and reports whether
+// provisioning succeeded, treating a non-2xx response, or a 2xx whose status is not
+// success, as failure so a baseline fails closed when the golden values did not land.
 func (p *provClient) submit(corimCBOR []byte) error {
-	req, err := http.NewRequest(http.MethodPost, p.url+provSubmitPath, bytes.NewReader(corimCBOR))
+	body, contentType := corimCBOR, corimsign.ContentType(false, profileString)
+	switch {
+	case p.signer != nil:
+		signed, err := p.signer.Sign(corimCBOR)
+		if err != nil {
+			return fmt.Errorf("signing CoRIM: %w", err)
+		}
+		body, contentType = signed, corimsign.ContentType(true, profileString)
+	case !p.unsigned:
+		return fmt.Errorf("no CoRIM signing key configured, and unsigned submission is not enabled")
+	}
+	req, err := http.NewRequest(http.MethodPost, p.url+provSubmitPath, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", fmt.Sprintf(`%s; profile="%s"`, provMediaType, profileString))
+	req.Header.Set("Content-Type", contentType)
+	if p.user != "" {
+		req.SetBasicAuth(p.user, p.password)
+	}
 	resp, err := p.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("submitting CoRIM: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ = io.ReadAll(resp.Body)
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("provisioning rejected: %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}

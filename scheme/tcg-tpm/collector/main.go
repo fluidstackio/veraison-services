@@ -96,11 +96,9 @@ func run() error {
 	}
 	var prov *provClient
 	if f.provisionURL != "" {
-		provHTTP, err := mtlsHTTPClient(f.veraisonClientCert, f.veraisonClientKey, f.veraisonCA, f.veraisonPin)
-		if err != nil {
+		if prov, err = newProvClientFromFlags(f); err != nil {
 			return fmt.Errorf("provisioning client: %w", err)
 		}
-		prov = newProvClient(provHTTP, f.provisionURL)
 	} else {
 		log.Printf("WARNING: --provision-url not set; enrolment does not provision AK anchors (provision manually with provisioning/provision.sh)")
 	}

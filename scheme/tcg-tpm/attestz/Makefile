@@ -84,7 +84,7 @@ BRIDGE_FLAGS = --dashboard-url=$(DASHBOARD_URL) --token-file=/secrets/ingest.tok
   --veraison-url=https://verification-service:8443 --provision-url=https://provisioning-service:9443 \
   --veraison-ca=/veraison-pki/veraison-rootCA.crt \
   --veraison-client-cert=/veraison-pki/veraison-client.crt --veraison-client-key=/veraison-pki/veraison-client.key \
-  --replace-anchor-on-reenroll --events-file=/state/events.jsonl
+  --replace-anchor-on-reenroll --provision-unsigned --events-file=/state/events.jsonl
 RUN_BRIDGE = $(COMPOSE) --profile tools run --rm bridge
 
 enroll: ## NODES="a b" (all when empty)

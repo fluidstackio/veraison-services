@@ -77,6 +77,8 @@ fs-tpm-collector \
   --veraison-client-key  ./pki/collector-to-veraison.key \
   --veraison-pin       <hex sha256 of Veraison server SPKI> \  # or --veraison-ca <pem>
   --provision-url      https://WDL101:9443 \   # provision AK anchors at enrolment
+  --provision-signing-key ./pki/corim-signer.key \  # COSE_Sign1 (rim+cose); or --provision-unsigned
+  --provision-signing-cert ./pki/corim-signer.crt \
   --cert-validity      72h
 ```
 
@@ -138,6 +140,19 @@ and no pin, and a device that reports no platform is rejected because the anchor
 cannot be keyed. Golden PCR reference values stay a separate per-firmware step
 ([`../provisioning`](../provisioning)). Omit `--provision-url` to disable it (lab:
 provision anchors manually); the collector logs a warning.
+
+The CoRIM is signed as COSE_Sign1 with `--provision-signing-key` and
+`--provision-signing-cert` (the certificate, then any intermediates, chaining to
+a CoRIM CA Veraison trusts) and posted as `application/rim+cose`; a Veraison with
+`require-signed-corim` takes nothing else. `--provision-unsigned` posts it bare
+instead, for a Veraison that accepts that; one of the two is required with
+`--provision-url`. `--provision-user` and `--provision-password-file` add HTTP
+basic auth; `--provision-pin` / `--provision-ca` trust the provisioning service
+separately from verification. Each enrolment submits the anchor under a fresh
+manifest ID, because Veraison's store refuses a second CoRIM under an existing
+one and has no withdraw; the scheme finds anchors by node id, and the pin decides
+which AK is current. `--replace-anchor-on-reenroll` keys the ID by node instead
+and needs the store's `force` option.
 
 ## Onboarding
 

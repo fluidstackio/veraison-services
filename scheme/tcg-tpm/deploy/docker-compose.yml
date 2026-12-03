@@ -38,6 +38,9 @@ services:
       - --replace-anchor-on-reenroll
       - --veraison-url=https://verification-service:8443
       - --provision-url=https://provisioning-service:9443
+      # This lab Veraison takes unsigned CoRIMs. Against one with
+      # require-signed-corim, give --provision-signing-key/--provision-signing-cert.
+      - --provision-unsigned
       - --veraison-ca=/pki/veraison-rootCA.crt
       - --veraison-client-cert=/pki/veraison-client.crt
       - --veraison-client-key=/pki/veraison-client.key
@@ -86,6 +89,7 @@ services:
       - --enrollment-ca-cert=/pki/enrollment-ca.crt
       - --pin-file=/registry/pins.json
       - --provision-url=https://provisioning-service:9443
+      - --provision-unsigned
       - --veraison-ca=/pki/veraison-rootCA.crt
       - --veraison-client-cert=/pki/veraison-client.crt
       - --veraison-client-key=/pki/veraison-client.key

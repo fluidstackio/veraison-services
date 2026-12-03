@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/veraison/services/scheme/tcg-tpm/bundle"
+	"github.com/veraison/services/scheme/tcg-tpm/corimsign"
 	"github.com/veraison/services/scheme/tcg-tpm/events"
 )
 
@@ -91,6 +92,32 @@ type Client struct {
 	http       *http.Client
 	verifyBase string
 	provBase   string
+
+	signer         *corimsign.Signer
+	unsigned       bool
+	user, password string
+}
+
+// WithCoRIMSigner makes SubmitCoRIM wrap each CoRIM in COSE_Sign1 and post it
+// as application/rim+cose, which a provisioning service with
+// require-signed-corim needs.
+func (c *Client) WithCoRIMSigner(s *corimsign.Signer) *Client {
+	c.signer = s
+	return c
+}
+
+// WithUnsignedCoRIMs lets SubmitCoRIM post bare CoRIMs (application/rim+cbor)
+// when no signer is set. Without it, and without a signer, SubmitCoRIM
+// refuses.
+func (c *Client) WithUnsignedCoRIMs() *Client {
+	c.unsigned = true
+	return c
+}
+
+// WithProvisioningBasicAuth sends HTTP basic auth on provisioning requests.
+func (c *Client) WithProvisioningBasicAuth(user, password string) *Client {
+	c.user, c.password = user, password
+	return c
 }
 
 // New wraps an HTTP client. verifyBase is the verification service base URL;
@@ -171,24 +198,40 @@ func (c *Client) SubmitEvidence(ctx context.Context, sessionURL string, wire []b
 	return body, nil
 }
 
-// SubmitCoRIM posts an unsigned CoRIM under the TCG-TPM profile to the
-// provisioning service and fails on a non-2xx status or a non-success status
-// in the response body.
+// SubmitCoRIM posts a CoRIM under the TCG-TPM profile to the provisioning
+// service, signed when a signer is set and bare only under
+// WithUnsignedCoRIMs, and fails on a non-2xx status or a non-success status in
+// the response body (Veraison reports a refused CoRIM as 200 with status
+// failed).
 func (c *Client) SubmitCoRIM(ctx context.Context, corimCBOR []byte) error {
 	if c.provBase == "" {
 		return errors.New("no provisioning service URL configured; cannot submit CoRIM")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.provBase+provSubmitPath, bytes.NewReader(corimCBOR))
+	body, contentType := corimCBOR, corimsign.ContentType(false, Profile)
+	switch {
+	case c.signer != nil:
+		signed, err := c.signer.Sign(corimCBOR)
+		if err != nil {
+			return fmt.Errorf("signing CoRIM: %w", err)
+		}
+		body, contentType = signed, corimsign.ContentType(true, Profile)
+	case !c.unsigned:
+		return errors.New("no CoRIM signer configured, and unsigned CoRIMs are not enabled")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.provBase+provSubmitPath, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", fmt.Sprintf(`%s; profile="%s"`, provMediaType, Profile))
+	req.Header.Set("Content-Type", contentType)
+	if c.user != "" {
+		req.SetBasicAuth(c.user, c.password)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("submitting CoRIM: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ = io.ReadAll(resp.Body)
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("provisioning rejected: %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
@@ -198,7 +241,12 @@ func (c *Client) SubmitCoRIM(ctx context.Context, corimCBOR []byte) error {
 	}
 	if json.Unmarshal(body, &r) == nil && r.Status != "" &&
 		!strings.EqualFold(r.Status, "success") && !strings.EqualFold(r.Status, "complete") {
-		return fmt.Errorf("provisioning status %q: %s", r.Status, r.FailureReason)
+		hint := ""
+		if strings.Contains(r.FailureReason, "already in store") {
+			hint = " (the Veraison store keeps the first CoRIM under a manifest ID and has no withdraw API: " +
+				"build anchors with replace=false, or enable the store's force option before replacing)"
+		}
+		return fmt.Errorf("provisioning status %q: %s%s", r.Status, r.FailureReason, hint)
 	}
 	return nil
 }

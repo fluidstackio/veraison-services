@@ -51,6 +51,14 @@ type flags struct {
 	veraisonPin        string
 	provisionURL       string
 
+	provisionCA           string
+	provisionPin          string
+	provisionSigningKey   string
+	provisionSigningCert  string
+	provisionUnsigned     bool
+	provisionUser         string
+	provisionPasswordFile string
+
 	certValidity time.Duration
 	enrollTTL    time.Duration
 	attestTTL    time.Duration
@@ -88,6 +96,13 @@ func parseFlags() *flags {
 	flag.StringVar(&f.veraisonCA, "veraison-ca", "", "PEM bundle to verify Veraison")
 	flag.StringVar(&f.veraisonPin, "veraison-pin", "", "hex sha-256 of Veraison's server SPKI to pin")
 	flag.StringVar(&f.provisionURL, "provision-url", "", "Veraison provisioning base URL (e.g. https://HOST:9443); enrolment provisions the AK anchor there. Omit to disable (lab: provision manually)")
+	flag.StringVar(&f.provisionCA, "provision-ca", "", "PEM bundle to verify the provisioning service; defaults to --veraison-ca")
+	flag.StringVar(&f.provisionPin, "provision-pin", "", "hex sha-256 of the provisioning service's SPKI to pin; defaults to --veraison-pin")
+	flag.StringVar(&f.provisionSigningKey, "provision-signing-key", "", "PEM private key that signs AK-anchor CoRIMs (COSE_Sign1, application/rim+cose); its certificate must chain to a CoRIM CA Veraison trusts")
+	flag.StringVar(&f.provisionSigningCert, "provision-signing-cert", "", "PEM certificate of --provision-signing-key, followed by any intermediates")
+	flag.BoolVar(&f.provisionUnsigned, "provision-unsigned", false, "post AK-anchor CoRIMs unsigned (application/rim+cbor); only a Veraison without require-signed-corim takes them")
+	flag.StringVar(&f.provisionUser, "provision-user", "", "HTTP basic-auth user for the provisioning service (e.g. provisioner); omit for none")
+	flag.StringVar(&f.provisionPasswordFile, "provision-password-file", "", "file holding the basic-auth password for --provision-user")
 	flag.DurationVar(&f.certValidity, "cert-validity", 72*time.Hour, "per-device cert lifetime (keep short; it is renewable); at most 90 days")
 	flag.DurationVar(&f.enrollTTL, "enroll-ttl", 2*time.Minute, "single-use enroll_id lifetime; at most 1h")
 	flag.DurationVar(&f.attestTTL, "attest-ttl", 2*time.Minute, "single-use attest_id lifetime; at most 1h")
@@ -115,6 +130,14 @@ func (f *flags) validate() error {
 		return fmt.Errorf("--veraison-url is required and must be https://")
 	case f.provisionURL != "" && !strings.HasPrefix(f.provisionURL, "https://"):
 		return fmt.Errorf("--provision-url must be https://")
+	case (f.provisionSigningKey == "") != (f.provisionSigningCert == ""):
+		return fmt.Errorf("--provision-signing-key and --provision-signing-cert go together")
+	case f.provisionSigningKey != "" && f.provisionUnsigned:
+		return fmt.Errorf("--provision-unsigned contradicts --provision-signing-key")
+	case f.provisionURL != "" && f.provisionSigningKey == "" && !f.provisionUnsigned:
+		return fmt.Errorf("--provision-url needs --provision-signing-key and --provision-signing-cert (or --provision-unsigned for a Veraison that takes unsigned CoRIMs)")
+	case (f.provisionUser == "") != (f.provisionPasswordFile == ""):
+		return fmt.Errorf("--provision-user and --provision-password-file go together")
 	case f.veraisonClientCert == "" || f.veraisonClientKey == "":
 		return fmt.Errorf("--veraison-client-cert and --veraison-client-key are required")
 	case f.veraisonCA == "" && f.veraisonPin == "":
