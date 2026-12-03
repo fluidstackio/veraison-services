@@ -1,0 +1,168 @@
+#!/bin/sh
+# enroll-@NODE_ID@.sh -- enrolls node @NODE_ID@ with the TCG-TPM collector.
+#
+#   sudo sh enroll-@NODE_ID@.sh [--prefix /opt/fs-tpm] [--check] [--force] [--tpm-device /dev/tpmrm0]
+#
+# A POSIX sh header followed by a gzip tar of the node's onboarding bundle
+# (fs-tpm-attestor, first-boot.sh, fs-attestor.conf, bootstrap credential). It
+# stops at the first failed step:
+#
+#   1. checks it runs as root, the TPM device and tpm2-tools are present, and
+#      the payload's sha-256 is the one recorded below
+#   2. unpacks to <prefix>/@NODE_ID@ (dirs 0700, keys 0600); a node that is
+#      already enrolled is refused unless --force
+#   3. provisions the TPM: persists (or reuses) the EK and AK and requires the
+#      EK to be the one the bootstrap credential is bound to
+#   4. enrolls, then installs periodic attestation
+#
+# --check stops after step 3 and spends nothing. The bootstrap key is the only
+# secret in this file: single use, bound to the EK below, and short-lived.
+#
+#   node                  @NODE_ID@
+#   bound EK sha-256      @EK_SHA256@
+#   bootstrap credential  @FINGERPRINT@
+#   valid until           @NOT_AFTER@
+#   collector             @COLLECTOR_URL@
+
+set -eu
+
+NODE_ID='@NODE_ID@'
+EK_SHA256='@EK_SHA256@'
+NOT_AFTER='@NOT_AFTER@'
+PAYLOAD_SHA256='@PAYLOAD_SHA256@'
+PAYLOAD_START=@PAYLOAD_START@
+
+prog="enroll-$NODE_ID"
+die() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+    exit 1
+}
+say() { printf '==> %s\n' "$*" >&2; }
+
+usage() {
+    cat <<USAGE
+usage: sudo sh $prog.sh [--prefix DIR] [--check] [--force] [--tpm-device DEV]
+
+  --prefix DIR       install root; the node lives in DIR/$NODE_ID (default /opt/fs-tpm)
+  --check            verify the host, the payload and the TPM's EK; spend nothing
+  --force            enroll again even if this node is already enrolled
+  --tpm-device DEV   TPM resource manager device (default /dev/tpmrm0)
+USAGE
+}
+
+prefix=/opt/fs-tpm
+check=0
+force=0
+tpm_dev=/dev/tpmrm0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --prefix)
+            [ $# -ge 2 ] || die "--prefix needs a directory"
+            prefix=$2
+            shift 2
+            ;;
+        --prefix=*) prefix=${1#--prefix=}; shift ;;
+        --tpm-device)
+            [ $# -ge 2 ] || die "--tpm-device needs a device path"
+            tpm_dev=$2
+            shift 2
+            ;;
+        --tpm-device=*) tpm_dev=${1#--tpm-device=}; shift ;;
+        --check) check=1; shift ;;
+        --force) force=1; shift ;;
+        -h | --help) usage; exit 0 ;;
+        *) usage >&2; die "unknown argument: $1" ;;
+    esac
+done
+
+# Both paths reach a root shell's mkdir, chmod and the attestor config, so they
+# are held to a plain absolute path.
+for p in "$prefix" "$tpm_dev"; do
+    case $p in
+        /*) ;;
+        *) die "$p: must be an absolute path" ;;
+    esac
+    case $p in
+        *[!A-Za-z0-9._/-]*) die "$p: may use only [A-Za-z0-9._/-]" ;;
+    esac
+done
+prefix=${prefix%/}
+[ -n "$prefix" ] || die "--prefix must not be /"
+
+self=$0
+[ -f "$self" ] && [ -r "$self" ] || die "run this file by its path: sudo sh $prog.sh"
+
+# --- 1. host checks ---------------------------------------------------------
+say "node $NODE_ID: bound EK $EK_SHA256, credential valid until $NOT_AFTER"
+[ "$(id -u)" = 0 ] || die "must run as root: sudo sh $self"
+[ -c "$tpm_dev" ] || die "no TPM at $tpm_dev: enable the TPM in firmware and load the tpm_tis or tpm_crb module, or pass --tpm-device"
+
+missing=
+for t in tpm2_getcap tpm2_createek tpm2_evictcontrol tpm2_nvread tpm2_readpublic \
+    tpm2_createak tpm2_flushcontext tpm2_startauthsession tpm2_policysecret \
+    tpm2_activatecredential tpm2_quote tpm2_pcrread; do
+    command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+done
+[ -z "$missing" ] || die "tpm2-tools missing:$missing (install the tpm2-tools package, version 5 or later)"
+for t in tail gzip tar mktemp; do
+    command -v "$t" >/dev/null 2>&1 || die "$t is required"
+done
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$1" | cut -d' ' -f1; }
+elif command -v openssl >/dev/null 2>&1; then
+    sha256() { openssl dgst -sha256 -r "$1" | cut -d' ' -f1; }
+else
+    die "sha256sum or openssl is required to check the payload"
+fi
+
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+if [ "$(expr "$now" \> "$NOT_AFTER")" = 1 ]; then
+    [ "$check" -eq 1 ] || die "the bootstrap credential expired at $NOT_AFTER: issue a new bundle"
+    say "warning: the bootstrap credential expired at $NOT_AFTER; enrollment would be refused"
+fi
+
+# --- 2. unpack --------------------------------------------------------------
+dest=$prefix/$NODE_ID
+[ ! -L "$dest" ] || die "$dest is a symbolic link; refusing to unpack through it"
+if [ -e "$dest/state/client.crt" ] && [ "$force" -eq 0 ]; then
+    die "$NODE_ID is already enrolled ($dest/state/client.crt exists); rerun with --force to enroll it again"
+fi
+
+umask 077
+mkdir -p "$prefix"
+stage=$(mktemp -d "$prefix/.enroll-$NODE_ID.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# The payload is copied once and checked and unpacked from that copy, so what
+# is unpacked is exactly what was checked.
+tail -c +"$PAYLOAD_START" "$self" >"$stage/payload.tgz"
+got=$(sha256 "$stage/payload.tgz")
+[ "$got" = "$PAYLOAD_SHA256" ] || die "payload sha-256 is $got, expected $PAYLOAD_SHA256: the file is damaged or was altered"
+mkdir "$stage/x"
+gzip -dc "$stage/payload.tgz" | (cd "$stage/x" && tar -xf -) || die "unpacking the payload failed"
+[ -d "$stage/x/$NODE_ID" ] || die "the payload has no $NODE_ID/ directory"
+
+mkdir -p "$dest"
+# Unlinked first: a scheduled attestation may be running the old binary, which
+# cannot be written over while it runs.
+rm -f "$dest/fs-tpm-attestor"
+cp -R "$stage/x/$NODE_ID/." "$dest/"
+if [ "$tpm_dev" != /dev/tpmrm0 ]; then
+    printf 'TPM="device:%s"\n' "$tpm_dev" >>"$dest/fs-attestor.conf"
+fi
+chown -R 0:0 "$dest"
+chmod 0700 "$dest" "$dest/bootstrap" "$dest/ek" "$dest/state"
+chmod 0600 "$dest/fs-attestor.conf" "$dest/bootstrap/bootstrap.key"
+chmod 0644 "$dest/bootstrap/bootstrap.crt" "$dest/README.txt"
+chmod 0755 "$dest/fs-tpm-attestor" "$dest/first-boot.sh"
+say "unpacked to $dest"
+
+# --- 3. provision, 4. enroll and schedule -----------------------------------
+if [ "$check" -eq 1 ]; then
+    sh "$dest/first-boot.sh" --check
+else
+    sh "$dest/first-boot.sh"
+fi
+exit 0
