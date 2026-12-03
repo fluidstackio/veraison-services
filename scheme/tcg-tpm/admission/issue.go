@@ -13,6 +13,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net/url"
 	"time"
 )
 
@@ -70,7 +71,7 @@ func IssueClientCert(p IssueParams) (*IssuedClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	der, cert, entry, err := signClient(p.NodeID, key.Public(), ekSHA, akSHA256(p.AKPub), p.CACert, p.CAKey, p.Validity)
+	der, cert, entry, err := signClient(p.NodeID, key.Public(), "", ekSHA, akSHA256(p.AKPub), p.CACert, p.CAKey, p.Validity)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +144,7 @@ func SignClientCSR(p CSRIssueParams) (*IssuedCert, error) {
 	if err != nil {
 		return nil, err
 	}
-	der, cert, entry, err := signClient(p.NodeID, p.CSR.PublicKey, ekSHA, akSHA256(p.AKPub), p.CACert, p.CAKey, p.Validity)
+	der, cert, entry, err := signClient(p.NodeID, p.CSR.PublicKey, "", ekSHA, akSHA256(p.AKPub), p.CACert, p.CAKey, p.Validity)
 	if err != nil {
 		return nil, err
 	}
@@ -191,11 +192,46 @@ func RenewClientCSR(p RenewParams) (*IssuedCert, error) {
 	if err := p.CSR.CheckSignature(); err != nil {
 		return nil, fmt.Errorf("CSR signature is invalid: %w", err)
 	}
-	der, cert, entry, err := signClient(p.NodeID, p.CSR.PublicKey, p.EKSHA256, p.AKSHA256, p.CACert, p.CAKey, p.Validity)
+	der, cert, entry, err := signClient(p.NodeID, p.CSR.PublicKey, "", p.EKSHA256, p.AKSHA256, p.CACert, p.CAKey, p.Validity)
 	if err != nil {
 		return nil, err
 	}
 	entry.Platform = p.Platform
+	return &IssuedCert{
+		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		Cert:    cert,
+		Entry:   entry,
+	}, nil
+}
+
+// HostIssueParams describes signing an SPDM host's CSR into a per-host client
+// certificate: node-id and kind SANs, no EK. Used at host enrollment and renewal.
+type HostIssueParams struct {
+	// NodeID is the host identity, set by the collector; the CSR's own subject
+	// and SANs are ignored.
+	NodeID string
+	CSR    *x509.CertificateRequest
+	// CACert / CAKey sign the client certificate (the enrollment CA).
+	CACert *x509.Certificate
+	CAKey  crypto.Signer
+	// Validity is the certificate lifetime; defaults to 90 days if zero.
+	Validity time.Duration
+}
+
+// SignHostCSR verifies a host-generated CSR and signs a per-host client
+// certificate from its public key, returning it with the host pin (kind
+// KindSPDMHost, no EK).
+func SignHostCSR(p HostIssueParams) (*IssuedCert, error) {
+	if p.CSR == nil {
+		return nil, fmt.Errorf("CSR is required")
+	}
+	if err := p.CSR.CheckSignature(); err != nil {
+		return nil, fmt.Errorf("CSR signature is invalid: %w", err)
+	}
+	der, cert, entry, err := signClient(p.NodeID, p.CSR.PublicKey, KindSPDMHost, "", "", p.CACert, p.CAKey, p.Validity)
+	if err != nil {
+		return nil, err
+	}
 	return &IssuedCert{
 		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
 		Cert:    cert,
@@ -215,10 +251,11 @@ func akSHA256(akPub crypto.PublicKey) string {
 }
 
 // signClient is the shared issuance core: it builds the client-auth template bound
-// to the node-id and EK fingerprint for subjectPub, signs it with the enrollment
-// CA, and derives the pin. It is keyed by the EK fingerprint (not the EK public
-// key) so renewal, which only has the pinned fingerprint, shares the same path.
-func signClient(nodeID string, subjectPub crypto.PublicKey, ekSHA256, akSHA256 string, caCert *x509.Certificate, caKey crypto.Signer, validity time.Duration) ([]byte, *x509.Certificate, Entry, error) {
+// to the node-id and EK fingerprint (or, for kind KindSPDMHost, the node-id and
+// kind) for subjectPub, signs it with the enrollment CA, and derives the pin. It
+// is keyed by the EK fingerprint (not the EK public key) so renewal, which only
+// has the pinned fingerprint, shares the same path.
+func signClient(nodeID string, subjectPub crypto.PublicKey, kind, ekSHA256, akSHA256 string, caCert *x509.Certificate, caKey crypto.Signer, validity time.Duration) ([]byte, *x509.Certificate, Entry, error) {
 	if nodeID == "" {
 		return nil, nil, Entry{}, fmt.Errorf("node id is required")
 	}
@@ -235,7 +272,16 @@ func signClient(nodeID string, subjectPub crypto.PublicKey, ekSHA256, akSHA256 s
 		return nil, nil, Entry{}, fmt.Errorf("validity must be positive")
 	}
 
-	sans, err := ClientSANs(nodeID, ekSHA256)
+	var sans []*url.URL
+	var err error
+	switch kind {
+	case "":
+		sans, err = ClientSANs(nodeID, ekSHA256)
+	case KindSPDMHost:
+		sans, err = HostSANs(nodeID)
+	default:
+		err = fmt.Errorf("unknown credential kind %q", kind)
+	}
 	if err != nil {
 		return nil, nil, Entry{}, err
 	}
@@ -269,6 +315,7 @@ func signClient(nodeID string, subjectPub crypto.PublicKey, ekSHA256, akSHA256 s
 
 	entry := Entry{
 		NodeID:           nodeID,
+		Kind:             kind,
 		ClientCertSHA256: CertSHA256(cert),
 		EKSHA256:         ekSHA256,
 		AKSHA256:         akSHA256,

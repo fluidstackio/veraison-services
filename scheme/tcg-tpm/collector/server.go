@@ -46,13 +46,16 @@ type collector struct {
 	enrollTTL    time.Duration
 	attestTTL    time.Duration
 
-	reg       *admission.Registry
-	regPath   string
-	regMu     sync.Mutex
-	verifier  *admission.Verifier
-	veraison  *veraisonClient
-	provision *provClient // nil = provisioning at enrollment disabled
-	events    *events.Recorder
+	reg      *admission.Registry
+	regPath  string
+	regMu    sync.Mutex
+	verifier *admission.Verifier
+	// hostVerifier is verifier for the fsattest host routes; its detections
+	// are recorded against those routes' actions.
+	hostVerifier *admission.Verifier
+	veraison     *veraisonClient
+	provision    *provClient // nil = provisioning at enrollment disabled
+	events       *events.Recorder
 
 	// logDir is where signed per-enrollment transcripts are written (the server's
 	// own, and the client's uploaded one). Empty disables transcript logging.
@@ -83,8 +86,9 @@ type collector struct {
 	endorsements *endorsementStore
 	servicesPool *x509.CertPool
 
-	pending ttlMap[*pendingEnroll] // enroll_id -> challenge
-	attests ttlMap[*pendingAttest] // attest_id -> verifier session
+	pending     ttlMap[*pendingEnroll]     // enroll_id -> challenge
+	attests     ttlMap[*pendingAttest]     // attest_id -> verifier session
+	spdmAttests ttlMap[*pendingSPDMAttest] // SPDM attest_id -> verifier session
 }
 
 // pendingEnroll is a credential-activation challenge awaiting the device's reply,
@@ -125,15 +129,32 @@ func (c *collector) handler() http.Handler {
 	mux.HandleFunc("POST "+wire.PathAttestEvidence, c.attestOnly(c.handleAttestEvidence))
 	mux.HandleFunc("POST "+wire.PathAttestRenew, c.attestOnly(c.handleAttestRenew))
 	mux.HandleFunc("GET "+wire.PathAttestBinary, c.attestOnly(c.handleAttestBinary))
+	mux.HandleFunc("POST "+wire.PathEnrollHost, c.enrollHostOnly(c.handleEnrollHost))
+	mux.HandleFunc("POST "+wire.PathSPDMRenew, c.spdmOnly(c.handleSPDMRenew))
+	mux.HandleFunc("GET "+wire.PathSPDMChallenge, c.spdmOnly(c.handleSPDMChallenge))
+	mux.HandleFunc("POST "+wire.PathSPDMEvidence, c.spdmOnly(c.handleSPDMEvidence))
 	return mux
 }
 
 // authedHandler is a route handler that has the verified client leaf in hand.
 type authedHandler func(http.ResponseWriter, *http.Request, *x509.Certificate)
 
-// enrollOnly authorizes an enroll route: the client cert must chain to a bootstrap
-// (or IDevID) CA. No pin is required -- the device is not enrolled yet.
+// enrollOnly authorizes a TPM enroll route: the client cert must chain to a
+// bootstrap (or IDevID) CA and not be a host credential. No pin is required --
+// the device is not enrolled yet.
 func (c *collector) enrollOnly(h authedHandler) http.HandlerFunc {
+	return c.bootstrapTier("", h)
+}
+
+// enrollHostOnly authorizes the host enroll route: a bootstrap credential of
+// kind spdm-host.
+func (c *collector) enrollHostOnly(h authedHandler) http.HandlerFunc {
+	return c.bootstrapTier(admission.KindSPDMHost, h)
+}
+
+// bootstrapTier admits a client cert that chains to a bootstrap CA and is of
+// the given kind ("" for TPM).
+func (c *collector) bootstrapTier(kind string, h authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		leaf := peerLeaf(r)
 		if leaf == nil {
@@ -142,17 +163,33 @@ func (c *collector) enrollOnly(h authedHandler) http.HandlerFunc {
 		}
 		if !admission.ChainsTo(leaf, c.bootstrapPool) {
 			writeDetectionErr(w, http.StatusForbidden,
-				c.verifier.Reject(admission.DetectBootstrapCertInvalid, "",
+				c.verifierFor(kind).Reject(admission.DetectBootstrapCertInvalid, "",
 					"client certificate is not a bootstrap credential"))
+			return
+		}
+		if err := c.checkKind(leaf, kind, admission.DetectBootstrapCertInvalid); err != nil {
+			writeDetectionErr(w, http.StatusForbidden, err)
 			return
 		}
 		h(w, r, leaf)
 	}
 }
 
-// attestOnly authorizes an attest route: the client cert must chain to the
-// enrollment CA and pass the pin / EK-binding checks (an enrolled device).
+// attestOnly authorizes a TPM attest route: the client cert must chain to the
+// enrollment CA, not be a host credential, and pass the pin / EK-binding checks
+// (an enrolled device).
 func (c *collector) attestOnly(h authedHandler) http.HandlerFunc {
+	return c.enrolledTier("", h)
+}
+
+// spdmOnly authorizes a /v1/spdm route: a pinned per-host credential.
+func (c *collector) spdmOnly(h authedHandler) http.HandlerFunc {
+	return c.enrolledTier(admission.KindSPDMHost, h)
+}
+
+// enrolledTier admits a client cert that chains to the enrollment CA, is of
+// the given kind ("" for TPM) and matches its pin.
+func (c *collector) enrolledTier(kind string, h authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		leaf := peerLeaf(r)
 		if leaf == nil {
@@ -163,12 +200,49 @@ func (c *collector) attestOnly(h authedHandler) http.HandlerFunc {
 			writeErr(w, http.StatusForbidden, nil, "client certificate is not an enrollment credential")
 			return
 		}
-		if err := c.verifier.VerifyClient(leaf); err != nil {
+		if err := c.checkKind(leaf, kind, admission.DetectMalformedClientCert); err != nil {
+			writeDetectionErr(w, http.StatusForbidden, err)
+			return
+		}
+		if err := c.verifierFor(kind).VerifyClient(leaf); err != nil {
 			writeDetectionErr(w, http.StatusForbidden, err)
 			return
 		}
 		h(w, r, leaf)
 	}
+}
+
+// checkKind returns a detection unless leaf is a credential of kind want: a
+// host credential on a TPM route, or the reverse, is host-kind-mismatch, and
+// an unreadable kind is the malformed detection the route uses.
+func (c *collector) checkKind(leaf *x509.Certificate, want string, malformed admission.DetectionKind) error {
+	nodeID, _ := admission.NodeIDFromCert(leaf) // for attribution only
+	v := c.verifierFor(want)
+	got, err := admission.KindFromCert(leaf)
+	if err != nil {
+		return v.Reject(malformed, nodeID, "%v", err)
+	}
+	if got != want {
+		return v.Reject(admission.DetectHostKindMismatch, nodeID,
+			"a credential of kind %s on a route for kind %s", kindName(got), kindName(want))
+	}
+	return nil
+}
+
+// verifierFor returns the verifier for routes of the given credential kind.
+func (c *collector) verifierFor(kind string) *admission.Verifier {
+	if kind == admission.KindSPDMHost {
+		return c.hostVerifier
+	}
+	return c.verifier
+}
+
+// kindName labels a credential kind for a detection.
+func kindName(kind string) string {
+	if kind == "" {
+		return "tpm"
+	}
+	return kind
 }
 
 // failer returns the error path shared by the enrollment steps: record the
@@ -584,16 +658,25 @@ func (c *collector) record(e events.Event) {
 }
 
 // recordDetection turns a security detection into an interaction event, mapping the
-// detection kind to the phase and action it occurred in.
-func (c *collector) recordDetection(d admission.Detection) {
+// detection kind to the phase and action it occurred in. host marks a detection
+// on an fsattest host route.
+func (c *collector) recordDetection(d admission.Detection, host bool) {
 	phase, action := events.PhaseAttest, events.ActionAttestEvidence
+	if host {
+		action = events.ActionSPDMEvidence
+	}
 	switch d.Kind {
 	case admission.DetectBootstrapCertInvalid, admission.DetectEKChainInvalid, admission.DetectEKNotEndorsed,
 		admission.DetectBootstrapEKMismatch, admission.DetectBootstrapReused, admission.DetectBootstrapUnbound,
 		admission.DetectAKNotBound:
 		phase, action = events.PhaseEnroll, events.ActionEnrollEK
+		if host {
+			action = events.ActionEnrollHost
+		}
 	case admission.DetectCredentialActivationFailed, admission.DetectNodeIDClaimMismatch:
 		phase, action = events.PhaseEnroll, events.ActionEnrollActivate
+	case admission.DetectSPDMNodeMismatch, admission.DetectSPDMNonceMismatch:
+		action = events.ActionSPDMEvidence
 	}
 	c.record(events.Event{
 		NodeID: d.NodeID, Phase: phase, Action: action,
@@ -601,10 +684,16 @@ func (c *collector) recordDetection(d admission.Detection) {
 	})
 }
 
-// pin records a device's credential, serializing registry writes.
+// pin records a device's credential, serializing registry writes. A pin never
+// changes kind: a host cannot take over a TPM device's node id, nor the
+// reverse; that is a host-kind-mismatch detection.
 func (c *collector) pin(e admission.Entry) error {
 	c.regMu.Lock()
 	defer c.regMu.Unlock()
+	if old, ok := c.reg.ByNodeID(e.NodeID); ok && old.Kind != e.Kind {
+		return c.verifier.Reject(admission.DetectHostKindMismatch, e.NodeID,
+			"node is pinned as kind %s; refusing to re-pin it as kind %s", kindName(old.Kind), kindName(e.Kind))
+	}
 	if err := c.reg.Upsert(e); err != nil {
 		return fmt.Errorf("recording pin: %w", err)
 	}

@@ -34,6 +34,11 @@ const (
 	ActionAttestEvidence  = "attest.evidence"
 	ActionAttestRenew     = "attest.renew"
 
+	// fsattest SPDM host actions (docs/fsattest-callback.md).
+	ActionEnrollHost   = "enroll.host"
+	ActionSPDMEvidence = "spdm.evidence"
+	ActionSPDMRenew    = "spdm.renew"
+
 	ResultOK       = "ok"
 	ResultRejected = "rejected"
 )
@@ -57,6 +62,9 @@ type Event struct {
 	// Veraison's key verifies this token and reads the tier from it, never from
 	// Tier. See JWTFromEAR for how the token is cut out of what Veraison returns.
 	EAR string `json:"ear,omitempty"`
+	// TargetID is the SPDM target an spdm.evidence event appraised; empty
+	// otherwise.
+	TargetID string `json:"target_id,omitempty"`
 }
 
 // Recorder appends events to a JSONL file (optional) and keeps the most recent in

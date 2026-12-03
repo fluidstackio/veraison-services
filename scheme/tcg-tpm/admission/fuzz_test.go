@@ -22,6 +22,8 @@ func FuzzSANExtraction(f *testing.F) {
 	f.Add(URNNodeID+"og-1", URNEKSHA256+ek, "")
 	f.Add(URNNodeID, URNNodeID+"og-1", URNEKSHA256)
 	f.Add(URNEKSHA256+strings.ToUpper(ek), "urn:other", URNNodeID+"a%20b")
+	f.Add(URNNodeID+"h-1", URNKind+KindSPDMHost, "")
+	f.Add(URNKind+KindSPDMHost, URNEKSHA256+ek, URNNodeID+"h-1")
 	f.Fuzz(func(t *testing.T, a, b, c string) {
 		cert := &x509.Certificate{}
 		for _, s := range []string{a, b, c} {
@@ -47,6 +49,17 @@ func FuzzSANExtraction(f *testing.F) {
 		bound, err := BootstrapEKSHA256(cert)
 		if (count(URNEKSHA256) == 0) != (bound == "" && err == nil) {
 			t.Fatalf("binding %q, %v with %d EK SANs", bound, err, count(URNEKSHA256))
+		}
+		// A certificate reads as a host credential only with exactly one kind
+		// SAN and no EK SAN, and as a TPM one only with no kind SAN.
+		switch kind, err := KindFromCert(cert); {
+		case err != nil:
+		case kind == KindSPDMHost && (count(URNKind) != 1 || count(URNEKSHA256) != 0):
+			t.Fatalf("host kind from %d kind and %d EK SANs", count(URNKind), count(URNEKSHA256))
+		case kind == "" && count(URNKind) != 0:
+			t.Fatalf("TPM kind with %d kind SANs", count(URNKind))
+		case kind != "" && kind != KindSPDMHost:
+			t.Fatalf("unknown kind %q accepted", kind)
 		}
 	})
 }

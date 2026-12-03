@@ -69,6 +69,8 @@ func FuzzWireRequests(f *testing.F) {
 	f.Add(uint8(3), []byte(`{"sealed":{"transcript":{}}}`))
 	f.Add(uint8(4), []byte(`{"node_id":"og-1","ek_sha256":"00","validity":"24h"}`))
 	f.Add(uint8(0), []byte(`{} {}`))
+	f.Add(uint8(5), []byte(`{"csr_pem":"x","agent":"fsattest/0.1.0"}`))
+	f.Add(uint8(6), []byte(`{"csr_pem":"x"}`))
 	f.Fuzz(func(t *testing.T, which uint8, body []byte) {
 		mk := []func() any{
 			func() any { return &wire.EnrollEKRequest{} },
@@ -76,7 +78,9 @@ func FuzzWireRequests(f *testing.F) {
 			func() any { return &wire.RenewRequest{} },
 			func() any { return &wire.EnrollLogUpload{} },
 			func() any { return &onboardRequest{} },
-		}[int(which)%5]
+			func() any { return &wire.EnrollHostRequest{} },
+			func() any { return &wire.SPDMRenewRequest{} },
+		}[int(which)%7]
 		v := mk()
 		if decodeJSON(bytes.NewReader(body), v) != nil {
 			return

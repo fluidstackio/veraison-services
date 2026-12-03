@@ -572,6 +572,9 @@ var severity = map[string]string{
 	"credential-mismatch":          "medium",
 	"node-id-claim-mismatch":       "medium",
 	"malformed-client-cert":        "medium",
+	"spdm-node-mismatch":           "high",
+	"spdm-nonce-mismatch":          "high",
+	"host-kind-mismatch":           "high",
 }
 
 func severityOf(kind string) string {
@@ -624,7 +627,7 @@ func aggregate(evs []events.Event, reg *admission.Registry, now time.Time, days,
 	for _, e := range evs {
 		day := e.Time.UTC().Format("2006-01-02")
 		switch {
-		case e.Result == events.ResultOK && e.Action == events.ActionAttestEvidence:
+		case e.Result == events.ResultOK && (e.Action == events.ActionAttestEvidence || e.Action == events.ActionSPDMEvidence):
 			bump(day, "att")
 			if e.Tier != "" {
 				tierCount[e.Tier]++
@@ -633,13 +636,13 @@ func aggregate(evs []events.Event, reg *admission.Registry, now time.Time, days,
 			if e.Time.After(s.lastSeen) {
 				s.lastSeen, s.lastTier = e.Time, e.Tier
 			}
-		case e.Result == events.ResultOK && e.Action == events.ActionEnrollActivate:
+		case e.Result == events.ResultOK && (e.Action == events.ActionEnrollActivate || e.Action == events.ActionEnrollHost):
 			bump(day, "enr")
 			s := devOf(e.NodeID)
 			if e.Time.After(s.lastSeen) {
 				s.lastSeen = e.Time
 			}
-		case e.Result == events.ResultOK && e.Action == events.ActionAttestRenew:
+		case e.Result == events.ResultOK && (e.Action == events.ActionAttestRenew || e.Action == events.ActionSPDMRenew):
 			bump(day, "ren")
 			s := devOf(e.NodeID)
 			if e.Time.After(s.lastSeen) {

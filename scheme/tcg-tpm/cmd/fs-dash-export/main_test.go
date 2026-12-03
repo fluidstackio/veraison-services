@@ -273,3 +273,24 @@ func TestSiteIngestURL(t *testing.T) {
 		}
 	}
 }
+
+// fsattest host events count as enrolments, renewals and attestations, and the
+// SPDM detections are shaded high.
+func TestAggregate_SPDMHost(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	evs := []events.Event{
+		{Time: now, NodeID: "h-1", Action: events.ActionEnrollHost, Result: events.ResultOK},
+		{Time: now, NodeID: "h-1", Action: events.ActionSPDMRenew, Result: events.ResultOK},
+		{Time: now, NodeID: "h-1", Action: events.ActionSPDMEvidence, Result: events.ResultOK, Tier: events.TierAffirming, TargetID: "GPU_0"},
+		{Time: now, NodeID: "h-1", Action: events.ActionSPDMEvidence, Result: events.ResultRejected, Detail: "spdm-nonce-mismatch"},
+	}
+	ds := aggregate(evs, nil, now, 1, 10)
+	if a := ds.activity[0]; a.Attestations != 1 || a.Enrollments != 1 || a.Renewals != 1 {
+		t.Fatalf("activity %+v", a)
+	}
+	for _, k := range []string{"spdm-node-mismatch", "spdm-nonce-mismatch", "host-kind-mismatch"} {
+		if severityOf(k) != "high" {
+			t.Errorf("%s: %s", k, severityOf(k))
+		}
+	}
+}

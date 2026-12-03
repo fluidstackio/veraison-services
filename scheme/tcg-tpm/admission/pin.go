@@ -15,17 +15,20 @@ import (
 )
 
 // Entry is the public-side pin for one enrolled device: the exact client
-// credential it may present, and the EK that credential is bound to.
+// credential it may present, and the EK that credential is bound to. An SPDM
+// host (Kind KindSPDMHost) has no EK; its pin is the credential alone.
 type Entry struct {
 	NodeID string `json:"node_id"`
+	// Kind is "" for a TPM device and KindSPDMHost for an fsattest host.
+	Kind string `json:"kind,omitempty"`
 	// ClientCertSHA256 pins the exact client leaf certificate (hex SHA-256 of
 	// its DER). Chaining to the enrollment CA is necessary but not sufficient --
 	// a device presents the one credential minted for it, nothing else.
 	ClientCertSHA256 string `json:"client_cert_sha256"`
 	// EKSHA256 is the device's EK fingerprint as recorded at enrollment, when
 	// credential activation proved the AK lives on this EK. The client cert's EK
-	// SAN must equal this.
-	EKSHA256 string `json:"ek_sha256"`
+	// SAN must equal this. Required for a TPM device, empty for a host.
+	EKSHA256 string `json:"ek_sha256,omitempty"`
 	// AKSHA256 optionally records the AK SPKI fingerprint for cross-reference.
 	AKSHA256 string `json:"ak_sha256,omitempty"`
 	// Platform is the device-reported platform / firmware class
@@ -126,8 +129,20 @@ func (r *Registry) Upsert(e Entry) error {
 	if e.NodeID == "" || e.NodeID != strings.TrimSpace(e.NodeID) {
 		return fmt.Errorf("entry node id %q is empty or padded", e.NodeID)
 	}
-	if !IsSHA256Hex(e.ClientCertSHA256) || !IsSHA256Hex(e.EKSHA256) {
+	if !IsSHA256Hex(e.ClientCertSHA256) {
 		return fmt.Errorf("entry fingerprints must be 64 hex chars")
+	}
+	switch e.Kind {
+	case "":
+		if !IsSHA256Hex(e.EKSHA256) {
+			return fmt.Errorf("entry fingerprints must be 64 hex chars")
+		}
+	case KindSPDMHost:
+		if e.EKSHA256 != "" || e.AKSHA256 != "" {
+			return fmt.Errorf("an %s entry carries no EK or AK", KindSPDMHost)
+		}
+	default:
+		return fmt.Errorf("entry kind %q is unknown", e.Kind)
 	}
 	if e.EnrolledAt == "" {
 		e.EnrolledAt = time.Now().UTC().Format(time.RFC3339)

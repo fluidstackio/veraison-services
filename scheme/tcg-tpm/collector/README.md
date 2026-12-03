@@ -1,7 +1,8 @@
 # TCG-TPM collector
 
 `fs-tpm-collector` is the connect-back gateway: an **mTLS server** that enrolls
-Opengear CM8100 devices and relays their TPM evidence to Veraison. Devices dial
+Opengear CM8100 devices and relays their TPM evidence to Veraison, and does the
+same for fsattest SPDM hosts (see [fsattest hosts](#fsattest-hosts-spdm)). Devices dial
 *in*; the collector holds the enrollment authority and the pin registry, and knows
 where Veraison is. The device holds only its TPM and its own key.
 
@@ -93,6 +94,39 @@ dials Veraison and provisioning with, is TLS 1.3 only. Each listener bounds head
 times (10s / 1m / 5m), request bodies are capped at 1 MiB, and JSON bodies must
 be one object with no unknown fields.
 
+## fsattest hosts (SPDM)
+
+A node with no TPM proof, an fsattest host collecting SPDM measurements from
+its BMCs, uses the same two tiers without credential activation. The contract,
+shared with the fsattest client, is
+[`../docs/fsattest-callback.md`](../docs/fsattest-callback.md).
+
+Its credentials carry the node-id SAN and `urn:fluidstack:kind:spdm-host`, never
+an EK SAN; a certificate with both is refused everywhere. TPM routes refuse a
+host credential and host routes refuse a TPM one, with a `host-kind-mismatch`
+detection; a host cannot enrol over a node pinned as a TPM device, nor the
+reverse.
+
+1. `POST /v1/enroll/host` (host bootstrap cert) signs the host's CSR. The
+   bootstrap credential lasts at most 7 days and is single-use whoever minted
+   it: it is claimed for the request, refused if spent or revoked
+   (`bootstrap-credential-reused`), and consumed before the certificate is
+   returned. The host is pinned by certificate fingerprint alone.
+2. `POST /v1/spdm/renew` re-signs from a fresh CSR; the pin moves to the new cert.
+3. `GET /v1/spdm/challenge` opens one Veraison session (one per target) and
+   returns `{attest_id, nonce_b64, expires_at}`. The nonce must be 32 bytes.
+   SPDM `attest_id`s are a separate table from TPM ones.
+4. `POST /v1/spdm/evidence?attest_id=` takes the fsattest CBOR bundle
+   (`Content-Type: application/vnd.fluidstack.spdm-evidence+cbor`, at most
+   1 MiB, else 415 / 413). The collector reads keys 3 (`node_id`), 4
+   (`target_id`) and 9 (`nonce`) from a map with untagged integer keys and no
+   duplicates; a `node_id` other than the channel's is `spdm-node-mismatch`, a
+   nonce other than the session's `spdm-nonce-mismatch` (409). It relays the
+   bundle with the same media type and returns `{ear, tier, target_id}`.
+
+Mint a lab host bootstrap credential with
+`fs-bootstrap-cert --host --node-id <host> ...` (7 days unless `--days` is lower).
+
 ## Provisioning at enrolment
 
 With `--provision-url`, `enroll/activate` builds the device's **AK trust-anchor
@@ -160,8 +194,13 @@ fs-tpm-collector ... \
   ([`../docs/connect-back-protocol.md`](../docs/connect-back-protocol.md) §5, §9).
   `404` if the device has never attested. The `ear` field is passed through: a JSON
   EAR is embedded as-is, a bare JWT is embedded as a JSON string.
-- `GET /v1/devices` — a `{"devices": [...]}` summary (`node_id`, `tier`, `at`) of
-  every device with a recorded attestation, for a dashboard or PEP.
+- `GET /v1/devices/{node}/spdm` — `{"targets": [...]}`, the latest stored EAR
+  for each SPDM target of an fsattest host (same record shape plus `target_id`).
+  Each target is kept separately, so one host's targets never overwrite each
+  other. `404` if the host has none.
+- `GET /v1/devices` — a `{"devices": [...]}` summary (`node_id`, `target_id` for
+  an SPDM target, `tier`, `at`) of every recorded attestation, for a dashboard
+  or PEP.
 
 Envelopes are JSON. Clients must present a certificate chaining to the services CA;
 the device bootstrap/enrollment CAs are not trusted on this listener.

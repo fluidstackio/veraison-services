@@ -39,6 +39,24 @@ const (
 	PathEnrollLog = "/v1/enroll/log"
 )
 
+// fsattest connect-back paths (docs/fsattest-callback.md): an SPDM host enrolls
+// with a host bootstrap credential and then attests over its per-host one.
+const (
+	// PathEnrollHost signs a host CSR into a per-host cert; host bootstrap tier.
+	PathEnrollHost = "/v1/enroll/host"
+	// PathSPDMRenew re-signs a per-host cert from a new CSR.
+	PathSPDMRenew = "/v1/spdm/renew"
+	// PathSPDMChallenge opens a verifier session for one SPDM target. GET.
+	PathSPDMChallenge = "/v1/spdm/challenge"
+	// PathSPDMEvidence submits an fsattest CBOR bundle for a challenge
+	// (query QueryAttestID).
+	PathSPDMEvidence = "/v1/spdm/evidence"
+)
+
+// SPDMEvidenceMediaType is the Content-Type of an fsattest evidence bundle, on
+// PathSPDMEvidence and on the relay to Veraison.
+const SPDMEvidenceMediaType = "application/vnd.fluidstack.spdm-evidence+cbor"
+
 // QueryAttestID is the query parameter naming the challenge an evidence POST
 // answers.
 const QueryAttestID = "attest_id"
@@ -163,6 +181,44 @@ type EvidenceResponse struct {
 	// Tier is an optional coarse verdict derived from the EAR, if the collector
 	// computes one.
 	Tier string `json:"tier,omitempty"`
+}
+
+// EnrollHostRequest is the body of POST /v1/enroll/host.
+type EnrollHostRequest struct {
+	// CSRPEM is the host-generated CSR; the collector signs it and sets the SANs.
+	CSRPEM string `json:"csr_pem"`
+	// Agent names the client build, e.g. fsattest/<version>. Logged only.
+	Agent string `json:"agent,omitempty"`
+}
+
+// SPDMRenewRequest is the body of POST /v1/spdm/renew.
+type SPDMRenewRequest struct {
+	// CSRPEM is a fresh host-generated CSR for the replacement credential.
+	CSRPEM string `json:"csr_pem"`
+}
+
+// HostCertResponse is the 200 body of POST /v1/enroll/host and /v1/spdm/renew.
+type HostCertResponse struct {
+	ClientCertPEM string `json:"client_cert_pem"`
+}
+
+// SPDMChallengeResponse is the body of GET /v1/spdm/challenge.
+type SPDMChallengeResponse struct {
+	AttestID string `json:"attest_id"`
+	// NonceB64 is the verifier's 32-byte session nonce, standard base64.
+	NonceB64 string `json:"nonce_b64"`
+	// ExpiresAt is when AttestID stops being accepted.
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// SPDMEvidenceResponse is the 200 body of POST /v1/spdm/evidence.
+type SPDMEvidenceResponse struct {
+	// EAR is the attestation result the verifier returned, verbatim.
+	EAR json.RawMessage `json:"ear"`
+	// Tier is affirming, warning, contraindicated or none.
+	Tier string `json:"tier"`
+	// TargetID is the bundle's target_id, echoed.
+	TargetID string `json:"target_id"`
 }
 
 // Detection mirrors admission.Detection on the wire, kept here so the device can

@@ -211,7 +211,11 @@ func run() error {
 	}
 	c.verifier = admission.NewVerifier(reg, func(d admission.Detection) {
 		log.Printf("DETECTION %s", d.Error())
-		c.recordDetection(d)
+		c.recordDetection(d, false)
+	})
+	c.hostVerifier = admission.NewVerifier(reg, func(d admission.Detection) {
+		log.Printf("DETECTION %s", d.Error())
+		c.recordDetection(d, true)
 	})
 
 	// Accept client certs chaining to either the bootstrap or the enrollment CA;

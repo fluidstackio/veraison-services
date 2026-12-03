@@ -33,6 +33,10 @@ type BootstrapParams struct {
 	// credential once that device is enrolled. Empty mints the legacy unbound
 	// (bearer) form.
 	EKSHA256 string
+	// Kind KindSPDMHost mints a host bootstrap credential (node-id and kind
+	// SANs, no EK): single-use, capped at MaxBoundBootstrapValidity, and
+	// accepted only on the host enrollment route. Empty mints a TPM credential.
+	Kind     string
 	Validity time.Duration
 	CACert   *x509.Certificate
 	CAKey    crypto.Signer
@@ -51,8 +55,9 @@ type Bootstrap struct {
 // MintBootstrap generates a device key and signs a bootstrap client
 // certificate carrying the node-id SAN and, when bound, the ek-sha256 SAN --
 // the same SAN pair an enrolled credential carries, read by NodeIDFromCert and
-// EKSHA256FromCert. A bound credential's validity is capped at
-// MaxBoundBootstrapValidity; an unbound one keeps the caller's choice.
+// EKSHA256FromCert. A host credential carries the node-id and kind SANs. A
+// bound or host credential's validity is capped at MaxBoundBootstrapValidity;
+// an unbound one keeps the caller's choice.
 func MintBootstrap(p BootstrapParams) (*Bootstrap, error) {
 	if p.CACert == nil || p.CAKey == nil {
 		return nil, fmt.Errorf("bootstrap CA cert and key are required")
@@ -66,6 +71,19 @@ func MintBootstrap(p BootstrapParams) (*Bootstrap, error) {
 	var sans []*url.URL
 	ek := strings.ToLower(strings.TrimSpace(p.EKSHA256))
 	switch {
+	case p.Kind != "" && p.Kind != KindSPDMHost:
+		return nil, fmt.Errorf("unknown credential kind %q", p.Kind)
+	case p.Kind == KindSPDMHost && ek != "":
+		return nil, fmt.Errorf("a host bootstrap credential carries no EK binding")
+	case p.Kind == KindSPDMHost:
+		if p.Validity > MaxBoundBootstrapValidity {
+			return nil, fmt.Errorf("a host bootstrap credential may live at most %s, got %s",
+				MaxBoundBootstrapValidity, p.Validity)
+		}
+		var err error
+		if sans, err = HostSANs(p.NodeID); err != nil {
+			return nil, err
+		}
 	case ek != "":
 		if p.Validity > MaxBoundBootstrapValidity {
 			return nil, fmt.Errorf("an EK-bound bootstrap credential may live at most %s, got %s",

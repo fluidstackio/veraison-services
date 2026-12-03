@@ -88,6 +88,19 @@ const (
 	// DetectBootstrapUnbound: the collector requires EK-bound bootstrap
 	// credentials and this one carries no EK binding.
 	DetectBootstrapUnbound DetectionKind = "bootstrap-unbound"
+
+	// SPDM host (fsattest) detections; see docs/fsattest-callback.md.
+
+	// DetectHostKindMismatch: a host credential was presented on a TPM route, a
+	// TPM credential on a host route, or a pin's kind differs from its
+	// credential's.
+	DetectHostKindMismatch DetectionKind = "host-kind-mismatch"
+	// DetectSPDMNodeMismatch: an SPDM evidence bundle names a node other than
+	// the one its channel authenticates.
+	DetectSPDMNodeMismatch DetectionKind = "spdm-node-mismatch"
+	// DetectSPDMNonceMismatch: an SPDM evidence bundle carries a nonce other
+	// than the one its verifier session issued.
+	DetectSPDMNonceMismatch DetectionKind = "spdm-nonce-mismatch"
 )
 
 // Detection is a reported channel-control event.
@@ -142,14 +155,23 @@ func (v *Verifier) Reject(kind DetectionKind, nodeID, format string, args ...any
 // The order matters for the quality of the report: identify the device first, so
 // an EK mismatch is attributed to the right node id rather than reported as an
 // anonymous failure.
+//
+// A host credential (kind SAN, no EK SAN) passes only against a host pin, and
+// a TPM credential only against a TPM pin whose EK it carries.
 func (v *Verifier) VerifyClient(leaf *x509.Certificate) error {
 	nodeID, err := NodeIDFromCert(leaf)
 	if err != nil {
 		return v.fire(DetectMalformedClientCert, "", "%v", err)
 	}
-	ekFromCert, err := EKSHA256FromCert(leaf)
+	kind, err := KindFromCert(leaf)
 	if err != nil {
 		return v.fire(DetectMalformedClientCert, nodeID, "%v", err)
+	}
+	var ekFromCert string
+	if kind == "" {
+		if ekFromCert, err = EKSHA256FromCert(leaf); err != nil {
+			return v.fire(DetectMalformedClientCert, nodeID, "%v", err)
+		}
 	}
 
 	pin, ok := v.reg.ByNodeID(nodeID)
@@ -162,6 +184,14 @@ func (v *Verifier) VerifyClient(leaf *x509.Certificate) error {
 		return v.fire(DetectCredentialMismatch, nodeID,
 			"presented client cert %s is not the pinned credential %s",
 			CertSHA256(leaf), pin.ClientCertSHA256)
+	}
+
+	if pin.Kind != kind {
+		return v.fire(DetectHostKindMismatch, nodeID,
+			"client cert is of kind %q but the device is pinned as kind %q", kind, pin.Kind)
+	}
+	if kind == KindSPDMHost {
+		return nil
 	}
 
 	if !IsSHA256Hex(pin.EKSHA256) || !strings.EqualFold(ekFromCert, pin.EKSHA256) {
@@ -186,8 +216,8 @@ func (v *Verifier) VerifyConnection(cs tls.ConnectionState) error {
 // ServerTLSConfig builds an mTLS server config that requires a client cert
 // chaining to clientCA and then applies the pin/EK checks. The device needs no
 // trust beyond its own credential and the server's identity, exactly because
-// everything else is endorsed by the TPM. TLS 1.3 only: the device clients
-// speak nothing older, so an older handshake is not one of them.
+// everything else is endorsed by the TPM. TLS 1.3 only: the device and host
+// clients speak nothing older, so an older handshake is not one of them.
 func (v *Verifier) ServerTLSConfig(serverCert tls.Certificate, clientCA *x509.CertPool) *tls.Config {
 	return &tls.Config{
 		MinVersion:       tls.VersionTLS13,

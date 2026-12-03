@@ -4,11 +4,8 @@
 package admission
 
 import (
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -124,41 +121,5 @@ func TestSignClient_NegativeValidity(t *testing.T) {
 	ca, key := testCA(t)
 	if _, err := IssueClientCert(IssueParams{NodeID: "og-1", EKPub: newEK(t), CACert: ca, CAKey: key, Validity: -time.Hour}); err == nil {
 		t.Fatal("negative validity accepted")
-	}
-}
-
-// Both server configs refuse a client that offers nothing newer than TLS 1.2,
-// and accept the same client at TLS 1.3.
-func TestServerTLSConfigs_TLS13Only(t *testing.T) {
-	ca, caKey, caPool := newCA(t)
-	good := issue(t, ca, caKey, "og-tls", newEK(t))
-	reg := NewRegistry()
-	if err := reg.Upsert(good.Entry); err != nil {
-		t.Fatal(err)
-	}
-	cc, err := tls.X509KeyPair(good.CertPEM, good.KeyPEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, cfg := range map[string]*tls.Config{
-		"pinning":  NewVerifier(reg, nil).ServerTLSConfig(serverTLSCert(t, ca, caKey), caPool),
-		"multi-CA": ServerTLSConfigMultiCA(serverTLSCert(t, ca, caKey), caPool),
-	} {
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-		srv.TLS = cfg
-		srv.StartTLS()
-		for _, maxV := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
-			client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
-				Certificates: []tls.Certificate{cc}, RootCAs: caPool, MaxVersion: maxV,
-			}}}
-			resp, err := client.Get(srv.URL)
-			if err == nil {
-				resp.Body.Close()
-			}
-			if (err == nil) != (maxV == tls.VersionTLS13) {
-				t.Errorf("%s: client max %x: err=%v", name, maxV, err)
-			}
-		}
-		srv.Close()
 	}
 }

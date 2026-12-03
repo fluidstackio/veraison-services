@@ -230,7 +230,8 @@ func setup(t testing.TB) *testEnv {
 		creds:           creds,
 	}
 
-	c.verifier = admission.NewVerifier(reg, func(d admission.Detection) { c.recordDetection(d) })
+	c.verifier = admission.NewVerifier(reg, func(d admission.Detection) { c.recordDetection(d, false) })
+	c.hostVerifier = admission.NewVerifier(reg, func(d admission.Detection) { c.recordDetection(d, true) })
 
 	srv := httptest.NewUnstartedServer(c.handler())
 	clientCAs := x509.NewCertPool()

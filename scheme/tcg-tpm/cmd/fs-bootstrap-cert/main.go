@@ -12,6 +12,10 @@
 // node-id from its SAN; the device's TPM identity is established inside the
 // channel by EK-chain validation and credential activation.
 //
+// With --host it mints an fsattest host bootstrap credential instead: node-id
+// and urn:fluidstack:kind:spdm-host SANs, no EK, single-use, at most 7 days,
+// accepted only on /v1/enroll/host (docs/fsattest-callback.md).
+//
 // In production these are rendered per device from foundry into the ZTP overlay.
 // This command is the lab / dev stand-in for that rendering step.
 package main
@@ -42,6 +46,7 @@ func run() error {
 		nodeID     = flag.String("node-id", "", "device identity; becomes the node-id SAN and CN (required)")
 		days       = flag.Int("days", 30, "bootstrap certificate validity in days (keep short; it is renewable); capped at 7 with --ek-sha256")
 		ekSHA256   = flag.String("ek-sha256", "", "bind the credential to this TPM EK (hex sha-256 of the EK public key, or of the EK certificate: foundry's ek_cert_hash): single-use, max 7 days")
+		host       = flag.Bool("host", false, "mint an fsattest SPDM host bootstrap credential (kind spdm-host, no EK): single-use, max 7 days, default 7")
 		outCert    = flag.String("out-cert", "", "output path for the bootstrap cert PEM (default bootstrap-<node>.crt)")
 		outKey     = flag.String("out-key", "", "output path for the bootstrap key PEM (default bootstrap-<node>.key)")
 	)
@@ -49,6 +54,16 @@ func run() error {
 
 	if *caCertPath == "" || *caKeyPath == "" || *nodeID == "" {
 		return fmt.Errorf("--ca-cert, --ca-key and --node-id are required")
+	}
+	var kind string
+	if *host {
+		if *ekSHA256 != "" {
+			return fmt.Errorf("--host and --ek-sha256 are exclusive: a host credential has no EK")
+		}
+		kind = admission.KindSPDMHost
+		if !flagSet("days") {
+			*days = 7
+		}
 	}
 	if *outCert == "" {
 		*outCert = "bootstrap-" + *nodeID + ".crt"
@@ -67,7 +82,7 @@ func run() error {
 	}
 
 	bs, err := admission.MintBootstrap(admission.BootstrapParams{
-		NodeID: *nodeID, EKSHA256: *ekSHA256, Validity: time.Duration(*days) * 24 * time.Hour,
+		NodeID: *nodeID, EKSHA256: *ekSHA256, Kind: kind, Validity: time.Duration(*days) * 24 * time.Hour,
 		CACert: caCert, CAKey: caKey,
 	})
 	if err != nil {
@@ -91,7 +106,18 @@ func run() error {
 		fmt.Printf("  ek SAN:   %s%s (single-use, EK-bound)\n", admission.URNEKSHA256, *ekSHA256)
 		fmt.Printf("  sha256:   %s\n", bs.SHA256)
 	}
+	if *host {
+		fmt.Printf("  kind SAN: %s%s (single-use, host)\n", admission.URNKind, admission.KindSPDMHost)
+		fmt.Printf("  sha256:   %s\n", bs.SHA256)
+	}
 	return nil
+}
+
+// flagSet reports whether the named flag was given on the command line.
+func flagSet(name string) bool {
+	set := false
+	flag.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
 }
 
 // mintBootstrapCert is the unbound form, kept for the tests and any caller of

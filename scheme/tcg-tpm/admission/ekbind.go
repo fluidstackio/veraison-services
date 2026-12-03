@@ -17,6 +17,11 @@
 //
 //	urn:fluidstack:tpm:node-id:<device id>
 //	urn:fluidstack:tpm:ek-sha256:<hex sha-256 of the EK SubjectPublicKeyInfo>
+//
+// A node with no TPM proof (an fsattest SPDM host) carries the node-id SAN and
+// a kind SAN instead of the EK SAN; see docs/fsattest-callback.md:
+//
+//	urn:fluidstack:kind:spdm-host
 package admission
 
 import (
@@ -34,6 +39,11 @@ const (
 	URNNodeID = "urn:fluidstack:tpm:node-id:"
 	// URNEKSHA256 prefixes the EK-binding SAN.
 	URNEKSHA256 = "urn:fluidstack:tpm:ek-sha256:"
+	// URNKind prefixes the credential-kind SAN.
+	URNKind = "urn:fluidstack:kind:"
+	// KindSPDMHost marks an fsattest host credential: node-id and kind SANs, no
+	// EK SAN, accepted only on the host enrollment and /v1/spdm/* routes.
+	KindSPDMHost = "spdm-host"
 )
 
 // EKSHA256 is the device-identity fingerprint used throughout: the hex SHA-256
@@ -96,6 +106,51 @@ func ClientSANs(nodeID, ekSHA256 string) ([]*url.URL, error) {
 		return nil, fmt.Errorf("building ek SAN: %w", err)
 	}
 	return []*url.URL{nu, eu}, nil
+}
+
+// HostSANs builds the URI SANs of an SPDM host credential: node-id and kind.
+func HostSANs(nodeID string) ([]*url.URL, error) {
+	if nodeID == "" {
+		return nil, fmt.Errorf("node id is empty")
+	}
+	nu, err := url.Parse(URNNodeID + nodeID)
+	if err != nil {
+		return nil, fmt.Errorf("building node-id SAN: %w", err)
+	}
+	ku, err := url.Parse(URNKind + KindSPDMHost)
+	if err != nil {
+		return nil, fmt.Errorf("building kind SAN: %w", err)
+	}
+	return []*url.URL{nu, ku}, nil
+}
+
+// KindFromCert returns the credential kind a certificate carries: "" for a TPM
+// credential (no kind SAN) or KindSPDMHost. An unknown kind, more than one kind
+// SAN, or a kind SAN alongside an EK SAN is an error, so no certificate can be
+// read as both a host and a TPM credential.
+func KindFromCert(cert *x509.Certificate) (string, error) {
+	var kinds []string
+	hasEK := false
+	for _, u := range cert.URIs {
+		s := u.String()
+		switch {
+		case strings.HasPrefix(s, URNKind):
+			kinds = append(kinds, strings.TrimPrefix(s, URNKind))
+		case strings.HasPrefix(s, URNEKSHA256):
+			hasEK = true
+		}
+	}
+	switch {
+	case len(kinds) == 0:
+		return "", nil
+	case len(kinds) > 1:
+		return "", fmt.Errorf("certificate carries more than one kind SAN")
+	case kinds[0] != KindSPDMHost:
+		return "", fmt.Errorf("certificate carries unknown kind %q", kinds[0])
+	case hasEK:
+		return "", fmt.Errorf("certificate carries both a kind SAN and an ek-sha256 SAN")
+	}
+	return KindSPDMHost, nil
 }
 
 // NodeIDFromCert extracts the device identity bound into a client certificate.

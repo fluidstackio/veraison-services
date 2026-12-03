@@ -151,13 +151,19 @@ func (vc *veraisonClient) openSession() (sessionURL, nonceB64 string, err error)
 	return sessionURL, parsed.Nonce, nil
 }
 
-// submit posts the CBOR evidence bundle to the session and returns the EAR.
+// submit posts the TPM CBOR evidence bundle to the session and returns the EAR.
 func (vc *veraisonClient) submit(sessionURL string, wire []byte) ([]byte, error) {
+	return vc.submitAs(sessionURL, bundle.EvidenceMediaType, wire)
+}
+
+// submitAs posts evidence of the given media type to the session and returns
+// the EAR. The media type selects the Veraison scheme that appraises it.
+func (vc *veraisonClient) submitAs(sessionURL, mediaType string, wire []byte) ([]byte, error) {
 	req, err := http.NewRequest(http.MethodPost, sessionURL, bytes.NewReader(wire))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", bundle.EvidenceMediaType)
+	req.Header.Set("Content-Type", mediaType)
 	resp, err := vc.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("submitting evidence: %w", err)
